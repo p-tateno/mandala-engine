@@ -1,4 +1,4 @@
-# Mandala Engine for Obsidian v0.35.2
+# Mandala Engine for Obsidian v0.35.3
 
 Markdownノートを中央に置き、8つの関連ノートを3×3で表示・編集する試作版です。v0.2では、メイン画面をマンダラだけにする集中モードを追加しました。
 
