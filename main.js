@@ -16,6 +16,7 @@ const EXPLORER_VIEW_TYPE = 'mandala-engine-explorer-view';
 const MANDALA_FOLDER = 'Mandala';
 const CELL_ORDER = [ 4, 5, 6, 3, 0, 7, 2, 1, 8 ];
 const DEFAULT_SETTINGS = {
+	publicFolder: '',
 	cellColorMode: 'all-white',
 	autoOpenRootNotes: true,
 	themeMode: 'auto',
@@ -42,6 +43,23 @@ class MandalaEngineSettingTab extends PluginSettingTab {
 		const { containerEl } = this;
 		containerEl.empty();
 		containerEl.createEl( 'h2', { text: 'Mandala Engine' } );
+
+		const folders = this.app.vault.getAllLoadedFiles()
+			.filter(f => f instanceof TFolder && !f.isRoot() && !f.path.split('/').some(part => part.startsWith('.')))
+			.map(f => f.path).sort();
+		new Setting(containerEl)
+			.setName('公開用フォルダ')
+			.setDesc('指定したフォルダとその配下を公開用と表示します。新しい子ノートは配下の Mandala に、写真は Attachments に保存します。設定だけでは公開されません。変更後は再読み込みしてください。')
+			.addDropdown(dropdown => {
+				dropdown.addOption('', '指定しない');
+				const current = this.plugin.settings.publicFolder;
+				if (current && !folders.includes(current)) dropdown.addOption(current, current + '（未検出）');
+				for (const path of folders) dropdown.addOption(path, path);
+				dropdown.setValue(current).onChange(async value => {
+					this.plugin.settings.publicFolder = value;
+					await this.plugin.saveData(this.plugin.settings);
+				});
+			});
 
 		new Setting( containerEl )
 			.setName( 'デフォルトの外観' )
@@ -509,6 +527,7 @@ class MandalaExplorerView extends ItemView {
 				children.push( {
 					position,
 					file: linkedFile,
+					cellText: this.plugin.cellText(frontmatter, position, linkedFile),
 					connectionType: this.plugin.getCellConnectionType(
 						frontmatter,
 						position,
@@ -563,7 +582,7 @@ class MandalaExplorerView extends ItemView {
 			setIcon( icon, 'file-text' );
 		}
 		const title = row.createEl( 'span', {
-			text: this.plugin.getMandalaTitle( file ),
+			text: entry.cellText?.title ?? this.plugin.getMandalaTitle( file ),
 			cls: 'mandala-explorer__title',
 		} );
 		if ( repeated ) {
@@ -759,11 +778,15 @@ class MandalaEngineView extends ItemView {
 		this.app.workspace.requestSaveLayout();
 	}
 
-	async navigateTo( file ) {
+	async navigateTo( file, viaSlot = 0 ) {
 		if ( this.editingPosition !== null ) {
 			return;
 		}
 		if ( this.mode === 'main' ) {
+			if (viaSlot) {
+				this.photoOrigins ??= new Map();
+				this.photoOrigins.set(file.path, {from:this.sourcePath, slot:viaSlot});
+			}
 			const existingIndex = this.track.indexOf( file.path );
 			if ( existingIndex >= 0 ) {
 				this.track = this.track.slice( 0, existingIndex + 1 );
@@ -814,6 +837,7 @@ class MandalaEngineView extends ItemView {
 			children.push( {
 				position,
 				file: linkedFile,
+				cellText: this.plugin.cellText(frontmatter, position, linkedFile),
 				connectionType: this.plugin.getCellConnectionType(
 					frontmatter,
 					position,
@@ -877,7 +901,7 @@ class MandalaEngineView extends ItemView {
 		}
 
 		const titleOptions = {
-			text: this.plugin.getMandalaTitle( file ),
+			text: entry.cellText?.title ?? this.plugin.getMandalaTitle( file ),
 			cls: `mandala-engine-outline__title${ expandable ? ' is-expandable' : '' } is-mandala-navigable`,
 		};
 		const title = expandable
@@ -907,7 +931,7 @@ class MandalaEngineView extends ItemView {
 			item.addClass( 'is-repeated' );
 			title.setAttr( 'aria-label', 'すでに表示済みのノート' );
 		}
-		const summary = String( frontmatter.mandala_summary || '' ).trim();
+		const summary = String(entry.cellText?.summary ?? frontmatter.mandala_summary ?? '').trim();
 		if ( summary ) {
 			row.createSpan( {
 				text: summary,
@@ -1485,6 +1509,7 @@ class MandalaEngineView extends ItemView {
 		this.clearMobileTouchGesture();
 		this.editMode = true;
 		this.editingPosition = position;
+		this.photoDraft = null;
 		this.editingInitial = {
 			title: String( title || '' ).trim(),
 			summary: String( summary || '' ).trim(),
@@ -1583,7 +1608,233 @@ class MandalaEngineView extends ItemView {
 		this.mobileEditorAnimating = false;
 	}
 
+	centerImage(file, frontmatter, previousFile, parentPosition) {
+		if (frontmatter.mandala_0_image) return frontmatter.mandala_0_image;
+		const origin = this.photoOrigins?.get(file.path);
+		let source = previousFile;
+		if (origin && (this.mode !== 'main' || previousFile?.path === origin.from)) {
+			source = this.app.vault.getAbstractFileByPath(origin.from);
+		}
+		if (!(source instanceof TFile)) return;
+		const fm = this.app.metadataCache.getFileCache(source)?.frontmatter || {};
+		let slot = parentPosition;
+		if (origin && source.path === origin.from) {
+			const link = this.plugin.cleanLink(fm['mandala_'+origin.slot]);
+			if (link && this.app.metadataCache.getFirstLinkpathDest(link,source.path)?.path === file.path)
+				slot = origin.slot;
+		}
+		return slot > 0 ? fm['mandala_'+slot+'_image'] : undefined;
+	}
+
+	cellPhoto( cell, file, path, editing, hasText ) {
+		const folder = (this.plugin.isSiteNote(file) ? this.plugin.sitePrefix() : '') + 'Attachments/';
+		const image = typeof path === 'string' && path.startsWith(folder)
+			&& /^mandala-[a-f0-9]{64}\.jpg$/.test(path.slice(folder.length))
+			&& this.app.vault.getAbstractFileByPath(path);
+		const src = (editing && this.photoDraft?.url) || ( editing && this.photoDraft?.removed ? '' :
+			image instanceof TFile ? this.app.vault.getResourcePath( image ) : '' );
+		cell.style.backgroundImage = '';
+		if ( ! src ) return;
+		const shade = editing ? 'linear-gradient(var(--background-primary) 0%,transparent 180%),' :
+			hasText ? 'linear-gradient(#0009,#0009),' : '';
+		cell.style.backgroundImage = shade + 'url(' + JSON.stringify( src ) + ')';
+		cell.style.backgroundSize = 'cover';
+		cell.style.backgroundPosition = 'center';
+		if ( hasText && ! editing ) {
+			for ( const el of cell.querySelectorAll('h3,p,a,span') ) el.style.setProperty('color','#fff','important');
+		}
+	}
+
+	registerCellPhotoDrop(cell, file, position) {
+		const resolve = event => {
+			if (this.draggedCell || !event.dataTransfer) return null;
+			const drag = this.app.dragManager?.draggable;
+			if (drag?.file instanceof TFile && drag.file.extension === 'md') return null;
+			if (drag?.files?.length === 1 && /^(png|jpe?g|webp)$/i.test(drag.files[0].extension))
+				return drag.files[0];
+			return this.getDroppedImageFile(event, file.path);
+		};
+		const accept = event => {
+			event.preventDefault();
+			event.stopImmediatePropagation();
+		};
+		const clear = () => {
+			cell.removeClass('is-drag-over');
+			cell.style.removeProperty('outline');
+		};
+		cell.addEventListener('dragover', event => {
+			if (!resolve(event)) return;
+			accept(event);
+			event.dataTransfer.dropEffect = 'copy';
+			cell.style.outline = '2px solid var(--interactive-accent)';
+		}, true);
+		cell.addEventListener('dragleave', clear);
+		cell.addEventListener('drop', async event => {
+			const image = resolve(event);
+			clear();
+			if (!image) return;
+			accept(event);
+			const mime = {jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp'}[image.extension.toLowerCase()];
+			if (!mime) return new Notice('JPEG・PNG・WebPを選んでください。');
+			if (this.loadingPhoto || this.savingPhoto || (this.editingPosition !== null && this.editingPosition !== position))
+				return new Notice('編集中のセルを保存またはキャンセルしてください。');
+			const confirm = this.plugin.isSiteNote(file) && !this.plugin.isSiteNote(image);
+			const session = this.editingInitial;
+			const editing = this.editingPosition === position;
+			this.loadingPhoto = true;
+			try {
+				const bytes = await this.app.vault.readBinary(image);
+				const url = await this.prepareCellPhoto(new Blob([bytes], {type:mime}));
+				if (this.getCurrentFile() !== file || session !== this.editingInitial || !cell.isConnected) return;
+				if (editing || confirm) {
+					if (!editing) await this.beginEditingFromCell(cell);
+					if (this.editingPosition !== position || this.getCurrentFile() !== file) return;
+					this.photoDraft = {url};
+					this.refreshPhotoPreview?.();
+					if (confirm) new Notice('保存すると公開用の写真を ' + this.plugin.sitePrefix() + 'Attachments に作成します。');
+					return;
+				}
+				const path = await this.storePhoto(file,{url});
+				const key = 'mandala_' + position + '_image';
+				await this.app.fileManager.processFrontMatter(file, fm => {
+					this.plugin.ensureIndependentRole(fm);
+					fm[key] = path;
+				});
+				await this.plugin.waitForFileMetadata(file, fm => fm[key] === path);
+				await this.plugin.refreshViews();
+			} catch (error) {
+				console.error(error);
+				new Notice('写真を配置できませんでした。画像と保存先を確認してください。');
+			} finally { this.loadingPhoto = false; }
+		}, true);
+	}
+
+	async prepareCellPhoto(photo) {
+		const url = URL.createObjectURL(photo);
+		try {
+			if (!['image/jpeg','image/png','image/webp'].includes(photo.type)) throw Error();
+			const img = new Image();
+			img.src = url;
+			await img.decode();
+			const size = Math.min(img.naturalWidth,img.naturalHeight);
+			const canvas = document.createElement('canvas');
+			canvas.width = canvas.height = Math.min(900,size);
+			const ctx = canvas.getContext('2d');
+			ctx.fillStyle = '#fff';
+			ctx.fillRect(0,0,canvas.width,canvas.height);
+			ctx.drawImage(img,(img.naturalWidth-size)/2,(img.naturalHeight-size)/2,size,size,0,0,canvas.width,canvas.height);
+			const preview = canvas.toDataURL('image/jpeg',0.86);
+			if (!preview.startsWith('data:image/jpeg;base64,')) throw Error();
+			return preview;
+		} finally { URL.revokeObjectURL(url); }
+	}
+
+	cellAction(actions, icon, label, cls = '') {
+		const button = actions.createEl('button', {
+			cls: ('mandala-cell-action ' + cls).trim(),
+			attr: { type: 'button', title: label, 'aria-label': label },
+		});
+		setIcon(button, icon);
+		if (!button.querySelector('svg')) button.textContent = label;
+		return button;
+	}
+
+	scopeBadge(nav, file) {
+		if (!this.plugin.sitePrefix()) return;
+		const site = this.plugin.isSiteNote(file);
+		const label = site ? '公開用' : '個人用';
+		const hint = site ? '公開用フォルダ内のノートです。公開済みかどうかは示しません。'
+			: '公開用フォルダの外にあるノートです。サイトの公開対象外です。';
+		const tag = nav.createEl('span', {
+			cls: 'mandala-scope' + (site ? ' is-site' : ''),
+			attr: {title: hint, 'aria-label': label + '。' + hint},
+		});
+		setIcon(tag.createEl('span'), site ? 'globe' : 'lock');
+		tag.createEl('span', {text: label});
+	}
+
+	editHint(kind, title, summary, photo) {
+		if (kind === 'reference') return '参照 · このセルだけ変更';
+		if (kind === 'child') return '子ノート · ノートを変更';
+		if (kind === 'root') return 'ルート · ノートを変更';
+		if (kind === 'missing') return 'リンク先が見つかりません';
+		if (title) return '新規 · 子ノートを作成';
+		if (summary) return '新規 · タイトルが必要';
+		return photo ? '写真 · ノートなし' : '空セル · 新規入力';
+	}
+
+	photoControls( actions, cell, file, position, path, kind ) {
+		const badge = cell.createEl('span', {cls:'mandala-edit-kind', attr:{role:'status'}});
+		const title = cell.querySelector('.mandala-engine-cell__note-editor');
+		const summary = cell.querySelector('.mandala-engine-cell__summary-editor');
+		const describe = () => {
+			const photo = !this.photoDraft?.removed && (path || this.photoDraft?.url);
+			const text = this.editHint(kind, title.innerText.trim(), summary.innerText.trim(), photo);
+			if (badge.textContent !== text) badge.textContent = text;
+		};
+		cell.addEventListener('input', describe);
+		const session = this.editingInitial;
+		actions.style.opacity = '1';
+		const pick = this.cellAction(actions, 'image', '背景画像を選択');
+		const remove = this.cellAction(actions, 'image-off', '背景画像を解除');
+		actions.style.flexWrap = 'wrap';
+		actions.style.maxWidth = '96%';
+		const update = () => {
+			describe();
+			remove.hidden = this.photoDraft?.removed || !(path || this.photoDraft?.url);
+			this.cellPhoto(cell, file, path, true, false);
+		};
+		this.refreshPhotoPreview = update;
+		update();
+		remove.onclick = () => { this.photoDraft = {removed:true}; update(); };
+		pick.onclick = () => {
+			const input = document.createElement('input');
+			input.type = 'file';
+			input.accept = 'image/jpeg,image/png,image/webp';
+			input.onchange = async () => {
+				const photo = input.files[0];
+				if (!photo || session !== this.editingInitial) return;
+				this.loadingPhoto = true;
+				try {
+					const preview = await this.prepareCellPhoto(photo);
+					if (session !== this.editingInitial || this.editingPosition !== position) return;
+					this.photoDraft = {url:preview};
+					update();
+				} catch { new Notice('写真を読み込めません。JPEG・PNG・WebPを選んでください。'); }
+				finally { this.loadingPhoto = false; }
+			};
+			input.click();
+		};
+	}
+
+	async storePhoto( file, draft ) {
+		if (!draft) return undefined;
+		if (draft.removed) return '';
+		const raw = Uint8Array.from(atob(draft.url.split(',')[1]), c=>c.charCodeAt(0));
+		// Canvas JPEG encoders can include JFIF and ICC segments. Keep only image data.
+		const parts = [raw.slice(0,2)];
+		let i=2;
+		while (i+4 < raw.length) {
+			const marker = raw[i+1];
+			if (marker===0xda) break;
+			const end=i+2+raw[i+2]*256+raw[i+3];
+			if (raw[i]!==255 || end<=i+2 || end>raw.length) throw Error('JPEG');
+			if (![0xfe].includes(marker) && !(marker>=0xe0 && marker<=0xef)) parts.push(raw.slice(i,end));
+			i=end;
+		}
+		parts.push(raw.slice(i));
+		const data = new Uint8Array(await new Blob(parts).arrayBuffer());
+		const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)), b=>b.toString(16).padStart(2,'0')).join('');
+		const folder = (this.plugin.isSiteNote(file) ? this.plugin.sitePrefix() : '') + 'Attachments';
+		const vault = this.app.vault;
+		if (!vault.getAbstractFileByPath(folder)) await vault.createFolder(folder);
+		const path = folder + '/mandala-' + hash + '.jpg';
+		if (!vault.getAbstractFileByPath(path)) await vault.createBinary(path,data.buffer);
+		return path;
+	}
+
 	hasUnsavedChanges() {
+		if (this.photoDraft) return true;
 		const values = this.getEditorValues();
 		return Boolean(
 			values
@@ -1596,6 +1847,7 @@ class MandalaEngineView extends ItemView {
 	}
 
 	async saveCurrentEditing() {
+		if (this.loadingPhoto) { new Notice('画像の読み込み中です。'); return false; }
 		if ( this.mobileEditorAnimating ) {
 			return false;
 		}
@@ -1612,10 +1864,36 @@ class MandalaEngineView extends ItemView {
 		const link = position === 0
 			? ''
 			: this.plugin.cleanLink( frontmatter[ `mandala_${ position }` ] || '' );
-		this.editingPosition = null;
-		const saved = position === 0
-			? await this.plugin.saveCenterCell( file, values.title, values.summary )
-			: await this.plugin.saveCell( file, position, link, values.title, values.summary );
+		const draft = this.photoDraft;
+		const onlyPhoto = position !== 0 && !link && !values.title && !values.summary && (draft || frontmatter['mandala_'+position+'_image']);
+		const photoChange = draft && (position === 0 || link) && values.title === this.editingInitial.title && values.summary === this.editingInitial.summary;
+		if (this.savingPhoto) return false;
+		this.savingPhoto = true;
+		let saved = false;
+		try {
+			const photo = await this.storePhoto(file,draft);
+			this.editingPosition = null;
+			if (onlyPhoto || photoChange) {
+				const key = 'mandala_'+position+'_image';
+				if (draft) {
+					await this.app.fileManager.processFrontMatter(file, fm => {
+						if (photo) {
+							this.plugin.ensureIndependentRole(fm);
+							fm[key] = photo;
+						} else delete fm[key];
+					});
+					await this.plugin.waitForFileMetadata(file, fm => (fm[key] || '') === photo);
+				}
+				await this.plugin.refreshViews();
+				saved = true;
+			} else {
+				saved = position === 0
+					? await this.plugin.saveCenterCell(file,values.title,values.summary,photo)
+					: await this.plugin.saveCell(file,position,link,values.title,values.summary,'',photo);
+			}
+		} catch (error) { console.error(error); new Notice('保存できませんでした。画像と保存先を確認してください。'); }
+		finally { this.savingPhoto = false; }
+		if (saved) this.photoDraft = null;
 		if ( saved ) {
 			this.editMode = false;
 			this.editingInitial = null;
@@ -1629,6 +1907,7 @@ class MandalaEngineView extends ItemView {
 	}
 
 	async discardCurrentEditing() {
+		this.photoDraft = null;
 		if ( this.mobileEditorAnimating ) {
 			return;
 		}
@@ -1981,16 +2260,13 @@ class MandalaEngineView extends ItemView {
 			}
 		} );
 
-		if ( ! linkedFile ) {
-			return;
-		}
-
+		if (!linkedFile && !this.plugin.getCellSnapshot(sourceFile,position).image) return;
 		cell.setAttr( 'draggable', 'true' );
 		cell.addEventListener( 'dragstart', ( event ) => {
 			this.draggedCell = {
 				sourcePath: sourceFile.path,
 				position,
-				linkedPath: linkedFile.path,
+				linkedPath: linkedFile?.path || '',
 				shareMode: event.altKey,
 			};
 			this.dragLastActivity = Date.now();
@@ -2577,6 +2853,7 @@ class MandalaEngineView extends ItemView {
 					trackButton.addEventListener( 'click', () => this.navigateTo( trackFile ) );
 				}
 			}
+			this.scopeBadge(trackNav, file);
 		}
 
 		const grid = workspace.createDiv( 'mandala-engine-grid' );
@@ -2613,6 +2890,7 @@ class MandalaEngineView extends ItemView {
 
 			if ( position === 0 ) {
 				const summary = frontmatter.mandala_summary || '';
+				this.registerCellPhotoDrop(cell, file, 0);
 				const isRootCell = this.mode === 'main' && this.track.length === 1;
 				const previousPath = this.mode === 'main' && this.track.length > 1
 					? this.track[ this.track.length - 2 ]
@@ -2655,10 +2933,8 @@ class MandalaEngineView extends ItemView {
 					} );
 
 					const actions = cell.createDiv( 'mandala-engine-cell__actions' );
-					const save = actions.createEl( 'button', {
-						text: '保存',
-						cls: 'mod-cta',
-					} );
+					this.photoControls(actions, cell, file, 0, frontmatter.mandala_0_image, this.plugin.getMandalaRole(file));
+					const save = this.cellAction(actions, 'check', '保存', 'mod-cta');
 					save.addEventListener( 'click', () => this.saveCurrentEditing() );
 
 					if ( previousFile instanceof TFile && parentPosition > 0 ) {
@@ -2671,8 +2947,8 @@ class MandalaEngineView extends ItemView {
 							parentPosition,
 							file
 						);
-						const isSharedCell = this.plugin.isSharedMandalaFile( file );
-						const remove = actions.createEl( 'button', { text: '削除' } );
+						const isSharedCell = connectionType !== 'reference' && this.plugin.isSharedMandalaFile( file );
+						const remove = this.cellAction(actions, 'trash-2', 'セルを削除');
 						remove.addEventListener( 'click', () => {
 							const finishAndReturn = async () => {
 								this.editingPosition = null;
@@ -2716,7 +2992,7 @@ class MandalaEngineView extends ItemView {
 						} );
 					}
 
-					const cancel = actions.createEl( 'button', { text: 'キャンセル' } );
+					const cancel = this.cellAction(actions, 'x', 'キャンセル');
 					cancel.addEventListener( 'click', () => this.requestExitEditing() );
 					continue;
 				}
@@ -2736,6 +3012,8 @@ class MandalaEngineView extends ItemView {
 				}
 
 				const parent = this.plugin.getMandalaParentLink( frontmatter, file );
+				const image = this.centerImage(file, frontmatter, previousFile, parentPosition);
+				if (image) this.cellPhoto(cell, file, image, false, true);
 				if ( isRootCell ) {
 					cell.addClass( 'is-editable' );
 					cell.dataset.canEdit = 'true';
@@ -2823,11 +3101,13 @@ class MandalaEngineView extends ItemView {
 			const connectionType = linkedFile
 				? this.plugin.getCellConnectionType( frontmatter, position, linkedFile )
 				: '';
+			const display = linkedFile ? this.plugin.cellText(frontmatter, position, linkedFile) : {title:'', summary:''};
 			const linkedRole = String( linkedFrontmatter.mandala_role || '' )
 				.trim()
 				.toLowerCase();
 			const linkedIsMandalaRoot = linkedFile instanceof TFile
 				&& ( linkedRole === 'root' || this.plugin.isLegacyRootFile( linkedFile ) );
+			this.registerCellPhotoDrop(cell, file, position);
 			if ( ! linkedFile ) {
 				this.registerEmptyCellDrop( cell, file, position );
 			}
@@ -2835,7 +3115,7 @@ class MandalaEngineView extends ItemView {
 			if ( this.editingPosition === position ) {
 				cell.addClass( 'is-editing' );
 				const noteEditor = cell.createEl( 'h3', {
-					text: linkedFile ? this.plugin.getMandalaTitle( linkedFile ) : '',
+					text: linkedFile ? display.title : '',
 					cls: 'mandala-engine-cell__note-editor',
 					attr: {
 						contenteditable: 'true',
@@ -2854,8 +3134,8 @@ class MandalaEngineView extends ItemView {
 				} );
 
 				const summaryEditor = cell.createEl( 'p', {
-					text: linkedFrontmatter.mandala_summary
-						? String( linkedFrontmatter.mandala_summary )
+					text: display.summary
+						? String( display.summary )
 						: '',
 					cls: 'mandala-engine-cell__summary-editor',
 					attr: {
@@ -2865,15 +3145,13 @@ class MandalaEngineView extends ItemView {
 				} );
 
 				const actions = cell.createDiv( 'mandala-engine-cell__actions' );
-				const save = actions.createEl( 'button', {
-					text: '保存',
-					cls: 'mod-cta',
-				} );
+				this.photoControls(actions, cell, file, position, frontmatter[property+'_image'], linkedFile ? connectionType : link ? 'missing' : '');
+				const save = this.cellAction(actions, 'check', '保存', 'mod-cta');
 				save.addEventListener( 'click', () => this.saveCurrentEditing() );
 
 				if ( linkedFile ) {
-					const isSharedCell = this.plugin.isSharedMandalaFile( linkedFile );
-					const remove = actions.createEl( 'button', { text: '削除' } );
+					const isSharedCell = connectionType !== 'reference' && this.plugin.isSharedMandalaFile( linkedFile );
+					const remove = this.cellAction(actions, 'trash-2', 'セルを削除');
 					remove.addEventListener( 'click', () => {
 						const finishEditing = async () => {
 							this.editingPosition = null;
@@ -2916,7 +3194,7 @@ class MandalaEngineView extends ItemView {
 					} );
 				}
 
-				const cancel = actions.createEl( 'button', { text: 'キャンセル' } );
+				const cancel = this.cellAction(actions, 'x', 'キャンセル');
 				cancel.addEventListener( 'click', () => this.requestExitEditing() );
 				continue;
 			}
@@ -2933,13 +3211,13 @@ class MandalaEngineView extends ItemView {
 					this.createReferenceTitle(
 						cell,
 						linkedFile,
-						this.plugin.getMandalaTitle( linkedFile )
+						display.title
 					);
 				} else {
-					cell.createEl( 'h3', { text: this.plugin.getMandalaTitle( linkedFile ) } );
+					cell.createEl( 'h3', { text: display.title } );
 				}
-				if ( linkedFrontmatter.mandala_summary ) {
-					const linkedSummary = String( linkedFrontmatter.mandala_summary );
+				if ( display.summary ) {
+					const linkedSummary = String( display.summary );
 					cell.createEl( 'p', {
 						text: linkedSummary,
 						cls: this.isShortCellSummary( linkedSummary )
@@ -2952,9 +3230,10 @@ class MandalaEngineView extends ItemView {
 				cell.addClass( 'is-empty' );
 			}
 			cell.dataset.canEdit = 'true';
-			cell.dataset.editTitle = linkedFile ? this.plugin.getMandalaTitle( linkedFile ) : '';
-			cell.dataset.editSummary = linkedFrontmatter.mandala_summary
-				? String( linkedFrontmatter.mandala_summary )
+			if (frontmatter[property+'_image']) this.cellPhoto(cell, file, frontmatter[property+'_image'], false, !!linkedFile);
+			cell.dataset.editTitle = linkedFile ? display.title : '';
+			cell.dataset.editSummary = display.summary
+				? String( display.summary )
 				: '';
 			cell.setAttr( 'tabindex', '0' );
 
@@ -2977,7 +3256,7 @@ class MandalaEngineView extends ItemView {
 					if ( event.altKey ) {
 						await this.openMarkdownFile( linkedFile );
 					} else {
-						await this.navigateTo( linkedFile );
+						await this.navigateTo( linkedFile, position );
 					}
 				}
 			} );
@@ -2985,7 +3264,7 @@ class MandalaEngineView extends ItemView {
 				if ( event.key === 'Enter' && ! event.metaKey && ! event.ctrlKey ) {
 					event.preventDefault();
 					if ( linkedFile ) {
-						await this.navigateTo( linkedFile );
+						await this.navigateTo( linkedFile, position );
 					} else {
 						await this.beginEditingFromCell( cell );
 					}
@@ -3501,6 +3780,14 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 			&& /^mandala_.+_0 \d{4}-\d{2}-\d{2}(?:_\d+)?$/.test( file.basename );
 	}
 
+	ensureIndependentRole( frontmatter ) {
+		// A reference does not establish a parent. Keep existing roles and parent links.
+		if ( ! String( frontmatter.mandala_role ?? '' ).trim()
+			&& ! String( frontmatter.mandala_parent ?? '' ).trim() ) {
+			frontmatter.mandala_role = 'root';
+		}
+	}
+
 	getMandalaRoleFromFrontmatter( frontmatter, file = null ) {
 		const role = String( frontmatter.mandala_role || '' ).trim().toLowerCase();
 		if ( role === 'root' || role === 'child' ) {
@@ -3522,6 +3809,25 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		return this.getMandalaRoleFromFrontmatter( frontmatter, file ) === 'child'
 			? this.cleanLink( frontmatter.mandala_parent || '' )
 			: '';
+	}
+
+	cellText( fm, position, target ) {
+		const key = 'mandala_' + position;
+		const local = this.getCellConnectionType(fm, position, target) === 'reference';
+		const meta = this.app.metadataCache.getFileCache(target)?.frontmatter || {};
+		const title = local && fm[key+'_title'];
+		const summary = local ? fm[key+'_summary'] : undefined;
+		return {
+			title: typeof title === 'string' && title.trim() ? title.trim() : this.getMandalaTitle(target),
+			summary: typeof summary === 'string' ? summary : String(meta.mandala_summary || ''),
+		};
+	}
+
+	setCellText( fm, key, title, summary ) {
+		for (const [suffix, value] of [['_title', title], ['_summary', summary]]) {
+			if (typeof value === 'string') fm[key+suffix] = value;
+			else delete fm[key+suffix];
+		}
 	}
 
 	getCellConnectionType( frontmatter, position, linkedFile = null ) {
@@ -3792,6 +4098,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		}
 		const rootFile = this.getMandalaRootFile( file );
 		await this.app.fileManager.processFrontMatter( rootFile, ( frontmatter ) => {
+			this.ensureIndependentRole( frontmatter );
 			frontmatter.mandala_background_image = `[[${ imageFile.path }]]`;
 			if ( ! Number.isFinite( Number( frontmatter.mandala_background_image_opacity ) ) ) {
 				frontmatter.mandala_background_image_opacity = 0.3;
@@ -4021,31 +4328,46 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		return safe.slice( 0, maxLength ) || 'untitled';
 	}
 
-	isInMandalaFolder( file ) {
-		return file instanceof TFile && file.parent?.path === MANDALA_FOLDER;
+	sitePrefix() {
+		const path = this.settings?.publicFolder;
+		if (typeof path !== 'string' || path.split('/').some(part => !part || part.startsWith('.') || part.includes('\\'))) return '';
+		return path + '/';
 	}
 
-	async ensureMandalaFolder() {
-		const existing = this.app.vault.getAbstractFileByPath( MANDALA_FOLDER );
+	isSiteNote( file ) {
+		const prefix = this.sitePrefix();
+		return !!prefix && file instanceof TFile && file.path.startsWith( prefix );
+	}
+
+	mandalaFolderFor( sourceFile ) {
+		return this.isSiteNote( sourceFile ) ? this.sitePrefix() + MANDALA_FOLDER : MANDALA_FOLDER;
+	}
+
+	isInMandalaFolder( file ) {
+		return file instanceof TFile && file.parent?.path === this.mandalaFolderFor( file );
+	}
+
+	async ensureMandalaFolder( folderPath = MANDALA_FOLDER ) {
+		const existing = this.app.vault.getAbstractFileByPath( folderPath );
 		if ( existing instanceof TFolder ) {
 			return existing;
 		}
 		if ( existing ) {
-			throw new Error( `「${ MANDALA_FOLDER }」というファイルが既にあります。` );
+			throw new Error( `「${ folderPath }」というファイルが既にあります。` );
 		}
-		return this.app.vault.createFolder( MANDALA_FOLDER );
+		return this.app.vault.createFolder( folderPath );
 	}
 
-	getAvailableMandalaPath( file, title, date = '' ) {
+	getAvailableMandalaPath( file, title, date = '', folderPath = MANDALA_FOLDER ) {
 		const titlePart = this.getSafeFilePart( title, 100 );
 		const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test( String( date || '' ) )
 			? String( date )
 			: '';
 		const base = cleanDate ? `${ titlePart } ${ cleanDate }` : titlePart;
-		let path = `${ MANDALA_FOLDER }/${ base }.md`;
+		let path = `${ folderPath }/${ base }.md`;
 		let suffix = 2;
 		while ( path !== file?.path && this.app.vault.getAbstractFileByPath( path ) ) {
-			path = `${ MANDALA_FOLDER }/${ base } ${ suffix }.md`;
+			path = `${ folderPath }/${ base } ${ suffix }.md`;
 			suffix += 1;
 		}
 		return path;
@@ -4073,6 +4395,10 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		if ( ! ( file instanceof TFile ) ) {
 			return file;
 		}
+		// Keep the paths of published articles and child notes stable on title edits.
+		if ( this.isSiteNote( file ) ) {
+			return file;
+		}
 		await this.ensureMandalaFolder();
 		const oldPath = file.path;
 		const datedName = file.basename.match(
@@ -4097,6 +4423,9 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 			return file;
 		}
 		const oldPath = file.path;
+		if ( this.isSiteNote( file ) ) {
+			return file;
+		}
 		const isAlreadyAtVaultRoot = file.parent === this.app.vault.getRoot();
 		const folderPath = moveToVaultRoot || isAlreadyAtVaultRoot
 			? ''
@@ -4115,6 +4444,8 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		await this.app.fileManager.processFrontMatter( sourceFile, ( frontmatter ) => {
 			delete frontmatter[ `mandala_${ position }` ];
 			delete frontmatter[ `mandala_${ position }_type` ];
+			delete frontmatter[ `mandala_${ position }_image` ];
+			this.setCellText(frontmatter, 'mandala_'+position);
 		} );
 		new Notice( 'Connection cleared.' );
 		await this.refreshViews();
@@ -4130,6 +4461,8 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		await this.app.fileManager.processFrontMatter( sourceFile, ( frontmatter ) => {
 			delete frontmatter[ `mandala_${ position }` ];
 			delete frontmatter[ `mandala_${ position }_type` ];
+			delete frontmatter[ `mandala_${ position }_image` ];
+			this.setCellText(frontmatter, 'mandala_'+position);
 		} );
 		if ( connectionType === 'child' && linkedFile instanceof TFile ) {
 			await this.app.fileManager.processFrontMatter( linkedFile, ( frontmatter ) => {
@@ -4229,6 +4562,8 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 				await this.app.fileManager.processFrontMatter( sourceFile, ( frontmatter ) => {
 					delete frontmatter[ `mandala_${ position }` ];
 					delete frontmatter[ `mandala_${ position }_type` ];
+			delete frontmatter[ `mandala_${ position }_image` ];
+			this.setCellText(frontmatter, 'mandala_'+position);
 				} );
 			}
 			return await this.trashMandalaBranch( deletePlan );
@@ -4288,10 +4623,18 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		const sourceSnapshot = this.getCellSnapshot( sourceFile, fromPosition );
 		const targetSnapshot = this.getCellSnapshot( sourceFile, toPosition );
 		await this.app.fileManager.processFrontMatter( sourceFile, ( frontmatter ) => {
+			this.ensureIndependentRole( frontmatter );
 			const fromProperty = `mandala_${ fromPosition }`;
 			const toProperty = `mandala_${ toPosition }`;
 			const fromTypeProperty = `${ fromProperty }_type`;
 			const toTypeProperty = `${ toProperty }_type`;
+			const { [fromProperty+'_title']: title, [fromProperty+'_summary']: summary } = frontmatter;
+			this.setCellText(frontmatter, fromProperty, frontmatter[toProperty+'_title'], frontmatter[toProperty+'_summary']);
+			this.setCellText(frontmatter, toProperty, title, summary);
+			const a = fromProperty+'_image', b = toProperty+'_image';
+			const image = frontmatter[a];
+			if (frontmatter[b]) frontmatter[a]=frontmatter[b]; else delete frontmatter[a];
+			if (image) frontmatter[b]=image; else delete frontmatter[b];
 			const fromValue = frontmatter[ fromProperty ];
 			const toValue = frontmatter[ toProperty ];
 			const fromType = frontmatter[ fromTypeProperty ];
@@ -4339,15 +4682,18 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		const frontmatter = cache && cache.frontmatter ? cache.frontmatter : {};
 		const property = `mandala_${ position }`;
 		const value = frontmatter[ property ] || '';
+		const image = frontmatter[property+'_image'];
 		if ( ! value ) {
-			return { value: '', type: '' };
+			return { value: '', type: '', image };
 		}
 		const linkedFile = this.app.metadataCache.getFirstLinkpathDest(
 			this.cleanLink( value ),
 			file.path
 		);
 		return {
-			value,
+			value, image,
+			title: frontmatter[property+'_title'],
+			summary: frontmatter[property+'_summary'],
 			type: frontmatter[ `${ property }_type` ]
 				|| this.getCellConnectionType( frontmatter, position, linkedFile ),
 		};
@@ -4357,6 +4703,14 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		await this.app.fileManager.processFrontMatter( file, ( frontmatter ) => {
 			const property = `mandala_${ position }`;
 			const typeProperty = `${ property }_type`;
+			if ( snapshot.image || snapshot.value ) this.ensureIndependentRole( frontmatter );
+			if (snapshot.value && snapshot.type !== 'child')
+				this.setCellText(frontmatter, property, snapshot.title, snapshot.summary);
+			else this.setCellText(frontmatter, property);
+			if (snapshot.image) {
+				if (this.isSiteNote(file) !== (!!this.sitePrefix() && snapshot.image.startsWith(this.sitePrefix()))) throw Error('画像は公開範囲を越えて移動できません');
+				frontmatter[property+'_image']=snapshot.image;
+			} else delete frontmatter[property+'_image'];
 			if ( snapshot.value ) {
 				frontmatter[ property ] = snapshot.value;
 				frontmatter[ typeProperty ] = snapshot.type || 'reference';
@@ -4374,7 +4728,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 			new Notice( '共有元のセルが空になっています。' );
 			return false;
 		}
-		if ( targetSnapshot.value ) {
+		if ( targetSnapshot.value || targetSnapshot.image ) {
 			new Notice( '共有先には空のセルを選んでください。' );
 			return false;
 		}
@@ -4389,6 +4743,8 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 
 		await this.applyCellSnapshot( targetFile, toPosition, {
 			value: this.getMandalaLink( sharedFile ),
+			title: sourceSnapshot.title ?? this.getMandalaTitle(sharedFile),
+			summary: sourceSnapshot.summary ?? String(this.app.metadataCache.getFileCache(sharedFile)?.frontmatter?.mandala_summary || ''),
 			type: 'reference',
 		} );
 		this.recordCellOperation( {
@@ -4487,14 +4843,16 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 				return;
 			}
 			frontmatter.mandala_role = 'child';
-			frontmatter.mandala_parent = `[[${ newParentFile.basename }]]`;
+			frontmatter.mandala_parent = this.isSiteNote( newParentFile )
+				? this.getMandalaLink( newParentFile )
+				: `[[${ newParentFile.basename }]]`;
 		} );
 	}
 
 	async transferCellAcrossMandalas( sourceFile, fromPosition, targetFile, toPosition ) {
 		const sourceSnapshot = this.getCellSnapshot( sourceFile, fromPosition );
 		const targetSnapshot = this.getCellSnapshot( targetFile, toPosition );
-		if ( ! sourceSnapshot.value ) {
+		if ( ! sourceSnapshot.value && !sourceSnapshot.image ) {
 			new Notice( '移動元のセルが空になっています。' );
 			return;
 		}
@@ -4529,7 +4887,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		await this.refreshViews();
 	}
 
-	async saveRootCell( file, title, summary ) {
+	async saveRootCell( file, title, summary, photo ) {
 		const cleanTitle = String( title || '' ).trim();
 		if ( ! cleanTitle ) {
 			new Notice( 'タイトルを入力してください。' );
@@ -4543,6 +4901,10 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 				frontmatter.mandala_theme = 'inherit';
 			}
 			frontmatter.mandala_title = cleanTitle;
+			if (photo !== undefined) {
+				if (photo) frontmatter.mandala_0_image = photo;
+				else delete frontmatter.mandala_0_image;
+			}
 			if ( summary ) {
 				frontmatter.mandala_summary = summary;
 			} else {
@@ -4571,12 +4933,12 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		return true;
 	}
 
-	async saveCenterCell( file, title, summary ) {
+	async saveCenterCell( file, title, summary, photo ) {
 		const cache = this.app.metadataCache.getFileCache( file );
 		const frontmatter = cache && cache.frontmatter ? cache.frontmatter : {};
 		const role = this.getMandalaRoleFromFrontmatter( frontmatter, file );
 		if ( role === 'root' ) {
-			return this.saveRootCell( file, title, summary );
+			return this.saveRootCell( file, title, summary, photo );
 		}
 
 		const cleanTitle = String( title || '' ).trim();
@@ -4587,6 +4949,10 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 
 		await this.app.fileManager.processFrontMatter( file, ( currentFrontmatter ) => {
 			currentFrontmatter.mandala_title = cleanTitle;
+			if (photo !== undefined) {
+				if (photo) currentFrontmatter.mandala_0_image = photo;
+				else delete currentFrontmatter.mandala_0_image;
+			}
 			if ( summary ) {
 				currentFrontmatter.mandala_summary = summary;
 			} else {
@@ -4632,7 +4998,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		this.app.workspace.requestSaveLayout();
 	}
 
-	async saveCell( sourceFile, position, noteName, title, summary, connectionType = '' ) {
+	async saveCell( sourceFile, position, noteName, title, summary, connectionType = '', photo = undefined ) {
 		const cleanName = this.cleanLink( noteName );
 		const cleanTitle = String( title || '' ).trim();
 		if ( ! cleanTitle ) {
@@ -4647,20 +5013,31 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		let resolvedConnectionType = [ 'child', 'reference' ].includes( requestedType )
 			? requestedType
 			: '';
+		if ( linkedFile && this.isSiteNote( sourceFile ) && ! this.isSiteNote( linkedFile ) ) {
+			new Notice( '公開フォルダ外のノートです。公開用フォルダ内のノートを選択してください。' );
+			return false;
+		}
+		if ( ! linkedFile && (cleanName || requestedType === 'reference') ) {
+			new Notice('リンク先が見つかりません。');
+			return false;
+		}
 		if ( ! linkedFile ) {
 			resolvedConnectionType = 'child';
-			await this.ensureMandalaFolder();
+			const folder = this.mandalaFolderFor( sourceFile );
+			await this.ensureMandalaFolder( folder );
 			const createdDate = this.getLocalDate();
 			const newPath = this.getAvailableMandalaPath(
 				null,
 				cleanTitle,
-				createdDate
+				createdDate,
+				folder
 			);
 			const body = [
 				'---',
 				`mandala_title: ${ JSON.stringify( cleanTitle ) }`,
 				`created: ${ createdDate }`,
 				'mandala_role: child',
+				...( this.isSiteNote( sourceFile ) ? [ 'publish: false' ] : [] ),
 				`mandala_parent: ${ JSON.stringify( this.getMandalaLink( sourceFile ) ) }`,
 				`mandala_summary: ${ JSON.stringify( summary || '' ) }`,
 				'mandala_color_mode: inherit',
@@ -4682,6 +5059,25 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 					position,
 					linkedFile
 				);
+			}
+			if ( resolvedConnectionType === 'reference' ) {
+				const key = 'mandala_' + position;
+				const link = this.getMandalaLink(linkedFile);
+				const localSummary = String(summary ?? '');
+				await this.app.fileManager.processFrontMatter(sourceFile, fm => {
+					this.ensureIndependentRole(fm);
+					fm[key] = link;
+					fm[key+'_type'] = 'reference';
+					this.setCellText(fm, key, cleanTitle, localSummary);
+					if (photo !== undefined) {
+						if (photo) fm[key+'_image'] = photo;
+						else delete fm[key+'_image'];
+					}
+				});
+				await this.waitForFileMetadata(sourceFile, fm => fm[key] === link &&
+					fm[key+'_title'] === cleanTitle && fm[key+'_summary'] === localSummary);
+				await this.refreshViews();
+				return true;
 			}
 			await this.app.fileManager.processFrontMatter( linkedFile, ( frontmatter ) => {
 				if ( resolvedConnectionType === 'child' ) {
@@ -4724,7 +5120,12 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		await this.app.fileManager.processFrontMatter( sourceFile, ( frontmatter ) => {
 			const property = `mandala_${ position }`;
 			const typeProperty = `${ property }_type`;
+			this.ensureIndependentRole( frontmatter );
+			this.setCellText(frontmatter, property);
 			frontmatter[ property ] = this.getMandalaLink( linkedFile );
+			if (photo !== undefined) {
+				if (photo) frontmatter[property+'_image']=photo; else delete frontmatter[property+'_image'];
+			}
 			frontmatter[ typeProperty ] = resolvedConnectionType
 				|| this.getCellConnectionType( frontmatter, position, linkedFile );
 		} );
