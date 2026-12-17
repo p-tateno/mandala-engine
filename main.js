@@ -1393,7 +1393,7 @@ class MandalaEngineView extends ItemView {
 				const photo = input.files?.[0];
 				if (!photo || !current()) return;
 				try {
-					const url = await this.prepareCellPhoto(photo);
+					const url = await this.prepareCellPhoto(photo, file);
 					if (!current()) return;
 					await this.beginEditingFromCell(cell);
 					if (this.editingPosition !== position || this.getCurrentFile() !== file) return;
@@ -1783,7 +1783,7 @@ class MandalaEngineView extends ItemView {
 			this.loadingPhoto = true;
 			try {
 				const bytes = await this.app.vault.readBinary(image);
-				const url = await this.prepareCellPhoto(new Blob([bytes], {type:mime}));
+				const url = await this.prepareCellPhoto(new Blob([bytes], {type:mime}), file);
 				if (this.getCurrentFile() !== file || session !== this.editingInitial || !cell.isConnected) return;
 				if (editing || confirm) {
 					if (!editing) await this.beginEditingFromCell(cell);
@@ -1808,7 +1808,25 @@ class MandalaEngineView extends ItemView {
 		}, true);
 	}
 
-	async prepareCellPhoto(photo) {
+	async prepareCellPhoto(photo, file) {
+		// An existing managed JPEG already has its final encoding. A second
+		// canvas pass would change its digest and create another attachment.
+		if (file && photo.type === 'image/jpeg' && photo.size <= 8 * 1024 * 1024) {
+			const bytes = await photo.arrayBuffer();
+			const hash = await this.cellPhotoHash(bytes);
+			const path = this.cellPhotoFolder(file) + '/mandala-' + hash + '.jpg';
+			const existing = this.app.vault.getAbstractFileByPath(path);
+			if (existing instanceof TFile && existing.path === path) {
+				if (await this.cellPhotoHash(await this.app.vault.readBinary(existing)) !== hash)
+					throw Error('Attachment hash mismatch');
+				return await new Promise((resolve, reject) => {
+					const reader = new FileReader();
+					reader.onload = () => resolve(reader.result);
+					reader.onerror = reader.onabort = () => reject(Error('JPEG'));
+					reader.readAsDataURL(photo);
+				});
+			}
+		}
 		const url = URL.createObjectURL(photo);
 		try {
 			if (!['image/jpeg','image/png','image/webp'].includes(photo.type)) throw Error();
@@ -1895,7 +1913,7 @@ class MandalaEngineView extends ItemView {
 				if (!photo || session !== this.editingInitial) return;
 				this.loadingPhoto = true;
 				try {
-					const preview = await this.prepareCellPhoto(photo);
+					const preview = await this.prepareCellPhoto(photo, file);
 					if (session !== this.editingInitial || this.editingPosition !== position) return;
 					this.photoDraft = {url:preview};
 					update();
@@ -1904,6 +1922,14 @@ class MandalaEngineView extends ItemView {
 			};
 			input.click();
 		};
+	}
+
+	cellPhotoFolder(file) {
+		return (this.plugin.isSiteNote(file) ? this.plugin.sitePrefix() : '') + 'Attachments';
+	}
+
+	async cellPhotoHash(data) {
+		return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)), b=>b.toString(16).padStart(2,'0')).join('');
 	}
 
 	async storePhoto( file, draft ) {
@@ -1923,8 +1949,8 @@ class MandalaEngineView extends ItemView {
 		}
 		parts.push(raw.slice(i));
 		const data = new Uint8Array(await new Blob(parts).arrayBuffer());
-		const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)), b=>b.toString(16).padStart(2,'0')).join('');
-		const folder = (this.plugin.isSiteNote(file) ? this.plugin.sitePrefix() : '') + 'Attachments';
+		const hash = await this.cellPhotoHash(data);
+		const folder = this.cellPhotoFolder(file);
 		const vault = this.app.vault;
 		if (!vault.getAbstractFileByPath(folder)) await vault.createFolder(folder);
 		const path = folder + '/mandala-' + hash + '.jpg';
