@@ -1268,7 +1268,7 @@ class MandalaEngineView extends ItemView {
 	startMobileTouchGesture( cell, sourceFile, position, linkedFile ) {
 		if (
 			! ( sourceFile instanceof TFile )
-			|| ! ( linkedFile instanceof TFile )
+			|| (!(linkedFile instanceof TFile) && !this.plugin.getCellSnapshot(sourceFile, position).image)
 			|| position === 0
 		) {
 			return;
@@ -1277,7 +1277,7 @@ class MandalaEngineView extends ItemView {
 		this.mobileTouchGesture = {
 			sourcePath: sourceFile.path,
 			position,
-			linkedPath: linkedFile.path,
+			linkedPath: linkedFile?.path || '',
 		};
 		const container = this.containerEl.children[ 1 ] || this.containerEl;
 		container.addClass( 'is-mobile-move-mode' );
@@ -1326,48 +1326,147 @@ class MandalaEngineView extends ItemView {
 		return true;
 	}
 
-	registerMobileTouchInteraction( cell, sourceFile, position, linkedFile ) {
+	confirmCellRemoval(file, position, linkedFile, connectionType) {
+		const isSharedCell = connectionType !== 'reference' && this.plugin.isSharedMandalaFile( linkedFile );
+		const finishEditing = async () => {
+			this.editingPosition = null;
+			this.editMode = false;
+			this.editingInitial = null;
+			this.mobileEditingOrigin = null;
+			await this.render();
+		};
+		if ( isSharedCell ) {
+			new DeleteSharedFileModal(
+				this.app,
+				this.plugin,
+				linkedFile,
+				async () => {
+					await this.plugin.clearSharedCell(
+						file,
+						position,
+						linkedFile,
+						connectionType
+					);
+					await finishEditing();
+				},
+				finishEditing
+			).open();
+			return;
+		}
+		new DeleteLinkedFileModal(
+			this.app,
+			this.plugin,
+			linkedFile,
+			connectionType,
+			async () => {
+				this.editingPosition = null;
+				this.editMode = false;
+				this.editingInitial = null;
+				this.mobileEditingOrigin = null;
+				await this.plugin.clearCell( file, position );
+			}
+		).open();
+	}
+
+	showMobileCellMenu(cell, file, position, linkedFile, point) {
+		const snapshot = this.plugin.getCellSnapshot(file, position);
+		const current = () => cell.isConnected && this.getCurrentFile() === file
+			&& this.editingPosition === null && !this.mobileTouchGesture
+			&& JSON.stringify(this.plugin.getCellSnapshot(file, position)) === JSON.stringify(snapshot);
+		const menu = new Menu();
+		const action = (title, icon, run) => menu.addItem(item => {
+			item.setTitle(title).setIcon(icon).onClick(() => {
+				if (!current()) return;
+				return run();
+			});
+		});
+		action('編集', 'pencil', () => this.beginEditingFromCell(cell));
+		if (linkedFile || snapshot.image) {
+			action('移動', 'move', () => this.startMobileTouchGesture(cell, file, position, linkedFile));
+		}
+		action('背景画像', 'image', () => {
+			// Open the picker within the iOS user gesture. Saving still requires the checkmark.
+			const input = cell.ownerDocument.createElement('input');
+			input.type = 'file';
+			input.accept = 'image/jpeg,image/png,image/webp';
+			input.onchange = async () => {
+				const photo = input.files?.[0];
+				if (!photo || !current()) return;
+				try {
+					const url = await this.prepareCellPhoto(photo);
+					if (!current()) return;
+					await this.beginEditingFromCell(cell);
+					if (this.editingPosition !== position || this.getCurrentFile() !== file) return;
+					this.photoDraft = {url};
+					this.refreshPhotoPreview?.();
+				} catch { new Notice('写真を読み込めません。JPEG・PNG・WebPを選んでください。'); }
+			};
+			input.click();
+		});
+		if (linkedFile || snapshot.image) {
+			menu.addSeparator();
+			action('削除', 'trash-2', () => {
+				if (linkedFile) {
+					this.confirmCellRemoval(file, position, linkedFile, snapshot.type);
+					return;
+				}
+				const modal = new Modal(this.app);
+				modal.contentEl.createEl('h3', {text:'セルから写真を外しますか？'});
+				modal.contentEl.createEl('p', {text:'画像ファイルは残ります。'});
+				modal.contentEl.createEl('button', {text:'キャンセル'}).onclick = () => modal.close();
+				modal.contentEl.createEl('button', {text:'写真を外す', cls:'mod-warning'}).onclick = async () => {
+					modal.close();
+					if (!current()) return;
+					await this.app.fileManager.processFrontMatter(file, fm => {
+						const key = 'mandala_' + position + '_image';
+						if (fm[key] === snapshot.image) delete fm[key];
+					});
+					await this.plugin.refreshViews();
+				};
+				modal.open();
+			});
+		}
+		menu.showAtPosition(point);
+	}
+
+	registerMobileTouchInteraction(cell, sourceFile, position, linkedFile) {
 		let timer = null;
-		let startX = 0;
-		let startY = 0;
-		cell.addEventListener( 'touchstart', ( event ) => {
-			if ( event.touches.length !== 1 || this.editingPosition !== null ) {
-				return;
-			}
-			if ( timer ) {
-				clearTimeout( timer );
-			}
-			const touch = event.touches[ 0 ];
+		let held = false;
+		let startX = 0, startY = 0;
+		const cancel = () => {
+			clearTimeout(timer);
+			timer = null;
+		};
+		cell.addEventListener('touchstart', event => {
+			cancel();
+			held = false;
+			if (event.touches.length !== 1 || this.editingPosition !== null || this.mobileTouchGesture) return;
+			const touch = event.touches[0];
 			startX = touch.clientX;
 			startY = touch.clientY;
-			timer = setTimeout( async () => {
+			timer = setTimeout(() => {
 				timer = null;
-				this.suppressMobileCellClick( sourceFile.path, position );
-				if ( linkedFile instanceof TFile && position !== 0 ) {
-					this.startMobileTouchGesture( cell, sourceFile, position, linkedFile );
-				} else {
-					await this.beginEditingFromCell( cell );
-				}
-			}, 600 );
-		}, { passive: true } );
-		cell.addEventListener( 'touchmove', ( event ) => {
-			if ( ! timer || ! event.touches.length ) {
-				return;
-			}
-			const touch = event.touches[ 0 ];
-			if ( Math.hypot( touch.clientX - startX, touch.clientY - startY ) > 12 ) {
-				clearTimeout( timer );
-				timer = null;
-			}
-		}, { passive: true } );
-		for ( const eventName of [ 'touchend', 'touchcancel' ] ) {
-			cell.addEventListener( eventName, () => {
-				if ( timer ) {
-					clearTimeout( timer );
-					timer = null;
-				}
-			}, { passive: true } );
-		}
+				if (!cell.isConnected || this.getCurrentFile() !== sourceFile ||
+					this.editingPosition !== null || this.mobileTouchGesture) return;
+				held = true;
+				this.suppressMobileCellClick(sourceFile.path, position);
+				if (position === 0) this.beginEditingFromCell(cell);
+				else this.showMobileCellMenu(cell, sourceFile, position, linkedFile, {x:startX, y:startY});
+			}, 600);
+		}, {passive:true});
+		cell.addEventListener('touchmove', event => {
+			const t = event.touches[0];
+			if (!t || event.touches.length !== 1 || Math.hypot(t.clientX-startX,t.clientY-startY)>12) cancel();
+		}, {passive:true});
+		cell.addEventListener('touchend', event => {
+			cancel();
+			if (held && event.cancelable) event.preventDefault();
+			held = false;
+		}, {passive:false});
+		cell.addEventListener('touchcancel', cancel, {passive:true});
+		cell.addEventListener('contextmenu', event => {
+			if (timer || held) event.preventDefault();
+		});
 	}
 
 	isForbiddenDragTarget( targetMandalaFile ) {
@@ -3150,47 +3249,9 @@ class MandalaEngineView extends ItemView {
 				save.addEventListener( 'click', () => this.saveCurrentEditing() );
 
 				if ( linkedFile ) {
-					const isSharedCell = connectionType !== 'reference' && this.plugin.isSharedMandalaFile( linkedFile );
 					const remove = this.cellAction(actions, 'trash-2', 'セルを削除');
 					remove.addEventListener( 'click', () => {
-						const finishEditing = async () => {
-							this.editingPosition = null;
-							this.editMode = false;
-							this.editingInitial = null;
-							this.mobileEditingOrigin = null;
-							await this.render();
-						};
-						if ( isSharedCell ) {
-							new DeleteSharedFileModal(
-								this.app,
-								this.plugin,
-								linkedFile,
-								async () => {
-									await this.plugin.clearSharedCell(
-										file,
-										position,
-										linkedFile,
-										connectionType
-									);
-									await finishEditing();
-								},
-								finishEditing
-							).open();
-							return;
-						}
-						new DeleteLinkedFileModal(
-							this.app,
-							this.plugin,
-							linkedFile,
-							connectionType,
-							async () => {
-								this.editingPosition = null;
-								this.editMode = false;
-								this.editingInitial = null;
-								this.mobileEditingOrigin = null;
-								await this.plugin.clearCell( file, position );
-							}
-						).open();
+						this.confirmCellRemoval(file, position, linkedFile, connectionType);
 					} );
 				}
 
