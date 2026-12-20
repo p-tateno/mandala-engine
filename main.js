@@ -15,6 +15,76 @@ const VIEW_TYPE = 'mandala-engine-view';
 const EXPLORER_VIEW_TYPE = 'mandala-engine-explorer-view';
 const MANDALA_FOLDER = 'Mandala';
 const CELL_ORDER = [ 4, 5, 6, 3, 0, 7, 2, 1, 8 ];
+// Cluster a small, unshaded sample. Seed by population and distance so
+// broad areas and distinctive accents both get a chance to be selected.
+function photoPalette(pixels) {
+	const bins = new Map();
+	for (let i=0; i<pixels.length; i+=4) {
+		if (pixels[i+3] < 128) continue;
+		const key = (pixels[i] >> 4)*256 + (pixels[i+1] >> 4)*16 + (pixels[i+2] >> 4);
+		const bin = bins.get(key) || {rgb:[0,0,0], n:0};
+		bin.n++;
+		for (let k=0;k<3;k++) bin.rgb[k]+=pixels[i+k];
+		bins.set(key,bin);
+	}
+	const points = [...bins.values()].map(({rgb,n}) => ({rgb:rgb.map(x=>x/n),n}));
+	if (!points.length) return [];
+	const distance = (a,b) => (a[0]-b[0])**2 + 1.5*(a[1]-b[1])**2 + (a[2]-b[2])**2;
+	function pick(pool, count, minDistance) {
+		const result = [];
+		while (result.length < count) {
+			let best, score = 0;
+			for (const point of pool) {
+				const d = result.length ? Math.min(...result.map(c=>distance(c,point.rgb))) : 1;
+				if (result.length && d < minDistance**2) continue;
+				const value = d*Math.sqrt(point.n);
+				if (value > score) { best=point.rgb; score=value; }
+			}
+			if (!best) break;
+			result.push(best);
+		}
+		return result;
+	}
+	let groups = pick(points,10,12).map(rgb=>({rgb}));
+	for (let pass=0;pass<5;pass++) {
+		const sums = groups.map(()=>({rgb:[0,0,0],n:0}));
+		for (const {rgb,n} of points) {
+			let nearest=0, min=Infinity;
+			groups.forEach((g,i)=>{
+				const d=distance(rgb,g.rgb);
+				if (d<min) { min=d; nearest=i; }
+			});
+			const sum=sums[nearest];
+			sum.n+=n;
+			for (let k=0;k<3;k++) sum.rgb[k]+=rgb[k]*n;
+		}
+		groups=sums.filter(g=>g.n).map(({rgb,n})=>({rgb:rgb.map(x=>x/n),n}));
+	}
+	const colors=pick(groups,5,38);
+	// For nearly monochrome photos offer lighter and darker variants too.
+	if (colors.length<3) {
+		for (const tone of [0,255]) {
+			const variant=colors[0].map(x=>x*0.65+tone*0.35);
+			if (colors.every(c=>distance(c,variant)>30**2)) colors.push(variant);
+		}
+	}
+	return colors.map(rgb=>'#'+rgb.map(x=>Math.round(x).toString(16).padStart(2,'0')).join(''));
+}
+
+function writePhoto(fm, key, path, scope) {
+	if (path === undefined) return;
+	if (path) fm[key+'_image'] = path;
+	else delete fm[key+'_image'];
+	if (key === 'mandala_0') {
+		fm.mandala_0_full = !!path && !!scope?.full;
+		return;
+	}
+	if (path && scope) fm[key+'_full'] = scope.full;
+	else delete fm[key+'_full'];
+	if (path && scope?.hidden) fm[key+'_hidden'] = true;
+	else delete fm[key+'_hidden'];
+}
+
 const DEFAULT_SETTINGS = {
 	publicFolder: '',
 	cellColorMode: 'all-white',
@@ -782,11 +852,12 @@ class MandalaEngineView extends ItemView {
 		if ( this.editingPosition !== null ) {
 			return;
 		}
+		const source = this.getCurrentFile();
+		if (viaSlot && source) {
+			this.photoOrigins ??= new Map();
+			this.photoOrigins.set(file.path, {from:source.path, slot:viaSlot});
+		}
 		if ( this.mode === 'main' ) {
-			if (viaSlot) {
-				this.photoOrigins ??= new Map();
-				this.photoOrigins.set(file.path, {from:this.sourcePath, slot:viaSlot});
-			}
 			const existingIndex = this.track.indexOf( file.path );
 			if ( existingIndex >= 0 ) {
 				this.track = this.track.slice( 0, existingIndex + 1 );
@@ -1060,7 +1131,7 @@ class MandalaEngineView extends ItemView {
 				this.dragNavigationInProgress = true;
 				this.draggedCell.crossPage = true;
 				try {
-					await this.navigateTo( linkedFile );
+					await this.navigateTo( linkedFile, position );
 				} finally {
 					this.dragLastActivity = Date.now();
 					setTimeout( () => {
@@ -1419,7 +1490,7 @@ class MandalaEngineView extends ItemView {
 					if (!current()) return;
 					await this.app.fileManager.processFrontMatter(file, fm => {
 						const key = 'mandala_' + position + '_image';
-						if (fm[key] === snapshot.image) delete fm[key];
+						if (fm[key] === snapshot.image) writePhoto(fm, 'mandala_'+position, '', null);
 					});
 					await this.plugin.refreshViews();
 				};
@@ -1707,42 +1778,200 @@ class MandalaEngineView extends ItemView {
 		this.mobileEditorAnimating = false;
 	}
 
-	centerImage(file, frontmatter, previousFile, parentPosition) {
-		if (frontmatter.mandala_0_image) return frontmatter.mandala_0_image;
+	// Keep placement photos on the source note, even when edited from the center.
+	photoTarget(file, position) {
+		const read = (owner, slot) => {
+			const fm = this.app.metadataCache.getFileCache(owner)?.frontmatter || {};
+			const key = 'mandala_'+slot;
+			return {owner, slot, key, link:fm[key], path:fm[key+'_image'],
+				full:fm[key+'_full'] === true, hidden:fm[key+'_hidden'] === true,
+				explicit:typeof fm[key+'_full'] === 'boolean' || fm[key+'_hidden'] === true};
+		};
+		const own = read(file, position);
+		if (position) return own;
 		const origin = this.photoOrigins?.get(file.path);
-		let source = previousFile;
-		if (origin && (this.mode !== 'main' || previousFile?.path === origin.from)) {
-			source = this.app.vault.getAbstractFileByPath(origin.from);
-		}
-		if (!(source instanceof TFile)) return;
-		const fm = this.app.metadataCache.getFileCache(source)?.frontmatter || {};
-		let slot = parentPosition;
-		if (origin && source.path === origin.from) {
-			const link = this.plugin.cleanLink(fm['mandala_'+origin.slot]);
-			if (link && this.app.metadataCache.getFirstLinkpathDest(link,source.path)?.path === file.path)
-				slot = origin.slot;
-		}
-		return slot > 0 ? fm['mandala_'+slot+'_image'] : undefined;
+		const from = this.mode === 'main' ? this.track[this.track.length-2] : origin?.from;
+		const parent = from && this.app.vault.getAbstractFileByPath(from);
+		if (!(parent instanceof TFile) || this.plugin.isSiteNote(parent) !== this.plugin.isSiteNote(file)) return own;
+		let slot = origin?.from === from ? origin.slot : 0;
+		if (!slot || this.app.metadataCache.getFirstLinkpathDest(this.plugin.cleanLink(read(parent,slot).link || ''),from)?.path !== file.path)
+			slot = this.plugin.findCellPositionLinkingTo(parent,file);
+		if (!(slot > 0)) return own;
+		const entry = read(parent,slot);
+		return own.path && !(entry.path && entry.explicit) ? own : entry;
 	}
 
-	async choosePhotoScope(file, position) {
-		if (position !== 0 || this.plugin.getMandalaRole(file) !== 'root') return false;
+	async savePlacement(target, path, scope) {
+		const {owner,slot,key,link} = target;
+		await this.app.fileManager.processFrontMatter(owner, fm => {
+			if (slot && fm[key] !== link) throw Error('Photo link changed');
+			if (path) this.plugin.ensureIndependentRole(fm);
+			writePhoto(fm,key,path,scope);
+		});
+		await this.plugin.waitForFileMetadata(owner, fm =>
+			(fm[key+'_image'] || '') === path && !!fm[key+'_full'] === !!(path && scope?.full)
+			&& !!fm[key+'_hidden'] === !!(path && scope?.hidden));
+	}
+
+	async choosePhotoScope(target, position, initial = target, creating = false) {
+		if (target.slot && !target.link && !creating) return undefined;
 		return new Promise(resolve => {
 			const modal = new Modal(this.app);
 			let result = null;
 			modal.onClose = () => resolve(result);
 			modal.onOpen = () => {
 				const box = modal.contentEl;
-				box.createEl('h3', {text:'写真をどこに表示しますか？'});
-				box.createEl('p', {text:'全体を選ぶと、写真を縦横3分割して9セルで1枚に見せます。個別の写真やリンクは残ります。'});
-				for (const [text, value] of [['このセルだけ',false],['全体（9セル）',true],['キャンセル',null]]) {
-					const button = box.createEl('button', {text});
-					button.style.margin = '4px';
-					button.onclick = () => { result = value; modal.close(); };
-				}
+				box.createEl('h3', {text:'背景画像の表示'});
+				const toggle = (label, checked) => {
+					const row = box.createEl('label');
+					row.style.display = 'block';
+					row.style.marginBottom = '1em';
+					const input = row.createEl('input', {attr:{type:'checkbox'}});
+					input.checked = checked;
+					row.createSpan({text:' '+label});
+					return input;
+				};
+				const show = target.slot > 0 && toggle(position ? 'このセルで写真を表示' : '上の階層のセルで写真を表示', !initial.hidden);
+				const full = toggle(position ? '移動先の9セル全体に表示' : 'このマンダラの9セル全体に表示', initial.full);
+				box.createEl('p',{text:'9セル表示をオフにすると中央だけに表示します。周囲のセルの写真やリンクは残ります。'});
+				if (target.slot) box.createEl('p',{text:'設定の保存先：'+target.owner.basename+' のセル '+target.slot});
+				box.createEl('button',{text:'キャンセル'}).onclick = () => modal.close();
+				box.createEl('button',{text:'決定',cls:'mod-cta'}).onclick = () => {
+					result = {full:full.checked, hidden:!!show && !show.checked};
+					modal.close();
+				};
 			};
 			modal.open();
 		});
+	}
+
+	photoSources(file, background) {
+		const target = this.photoTarget(file,0);
+		const fm = this.app.metadataCache.getFileCache(file)?.frontmatter || {};
+		const images = new Map();
+		const add = (path,label) => {
+			const prefix = this.cellPhotoFolder(file)+'/';
+			if (typeof path !== 'string' || !path.startsWith(prefix) ||
+				!/^mandala-[a-f0-9]{64}\.jpg$/.test(path.slice(prefix.length))) return;
+			const image = this.app.vault.getAbstractFileByPath(path);
+			if (image instanceof TFile && !images.has(image)) images.set(image,label);
+		};
+		add(target.path,target.full ? '9セル全体' : '中央');
+		if (!target.full || !images.size) {
+			const labels = ['中央','下','左下','左','左上','上','右上','右','右下'];
+			for (const slot of CELL_ORDER) {
+				const key = 'mandala_'+slot;
+				if (slot && !fm[key+'_hidden']) add(fm[key+'_image'],labels[slot]);
+			}
+		}
+		if (background instanceof TFile && /^(jpg|jpeg|png|webp|gif|avif)$/i.test(background.extension)
+			&& !images.has(background)) images.set(background,'背景画像');
+		return [...images];
+	}
+
+	async extractPhotoColors(image, doc) {
+		const bytes = await this.app.vault.readBinary(image);
+		const url = URL.createObjectURL(new Blob([bytes],{type:'image/'+image.extension.replace(/^jpg$/i,'jpeg').toLowerCase()}));
+		try {
+			const img = doc.createElement('img');
+			img.src = url;
+			await img.decode();
+			const canvas = doc.createElement('canvas');
+			canvas.width = canvas.height = 80;
+			const ctx = canvas.getContext('2d');
+			ctx.drawImage(img,0,0,80,80);
+			return photoPalette(ctx.getImageData(0,0,80,80).data);
+		} finally { URL.revokeObjectURL(url); }
+	}
+
+	addPhotoPalette(panel,container,file,background,picker) {
+		const sources = this.photoSources(file,background);
+		const toggle = panel.createEl('button',{text:'写真から色を選ぶ'});
+		const area = panel.createDiv();
+		area.hidden = true;
+		const original = picker.value;
+		const property = '--mandala-background-color';
+		const previous = container.style.getPropertyValue(property);
+		let generation = 0;
+		const restore = () => {
+			picker.value = original;
+			if (previous) container.style.setProperty(property,previous);
+			else container.style.removeProperty(property);
+		};
+		const close = () => {
+			generation++;
+			if (area.hidden) return;
+			area.hidden = true;
+			toggle.textContent = '写真から色を選ぶ';
+			restore();
+		};
+		const status = area.createEl('small',{attr:{role:'status'}});
+		const choices = area.createDiv();
+		choices.style.cssText = 'display:flex;gap:5px;margin:8px 0;flex-wrap:wrap';
+		const actions = area.createDiv();
+		actions.style.cssText = 'display:flex;gap:6px;justify-content:flex-end';
+		const cancel = actions.createEl('button',{text:'取消'});
+		cancel.onclick = close;
+		const apply = actions.createEl('button',{text:'適用',cls:'mod-cta'});
+		apply.onclick = async () => {
+			if (this.getCurrentFile() !== file || area.hidden) return;
+			apply.disabled = true;
+			await this.plugin.setPageBackground(file,picker.value);
+			apply.disabled = false;
+		};
+		const preview = color => {
+			picker.value = color;
+			container.style.setProperty(property,color);
+			status.textContent = 'プレビュー '+color.toUpperCase();
+			apply.disabled = false;
+			for (const button of choices.children) {
+				const selected = button.title === color;
+				button.setAttribute('aria-pressed',String(selected));
+				button.style.outline = selected ? '2px solid var(--text-normal)' : '';
+			}
+		};
+		picker.addEventListener('change', () => {
+			if (area.hidden) this.plugin.setPageBackground(file,picker.value);
+			else preview(picker.value);
+		});
+		if (!sources.length) {
+			toggle.disabled = true;
+			toggle.title = '表示中の写真がありません';
+			return close;
+		}
+		const select = area.createEl('select',{attr:{'aria-label':'色を抽出する写真'}});
+		area.prepend(select);
+		select.style.width = '100%';
+		select.hidden = sources.length === 1;
+		sources.forEach(([,label],i)=>select.createEl('option',{attr:{value:String(i)},text:label}));
+		const load = async () => {
+			const id = ++generation;
+			const [image,label] = sources[Number(select.value)];
+			choices.empty();
+			apply.disabled = true;
+			status.textContent = '色を抽出中…';
+			try {
+				const colors = await this.extractPhotoColors(image,container.ownerDocument);
+				if (id !== generation || !panel.isConnected) return;
+				if (!colors.length) throw Error('No opaque colors');
+				status.textContent = label+'の写真から選択';
+				for (const color of colors) {
+					const chip = choices.createEl('button',{attr:{title:color,'aria-label':color,'aria-pressed':'false'}});
+					chip.style.cssText = 'background:'+color+';width:32px;height:32px;min-width:0;padding:0;border:1px solid #8886;outline-offset:1px';
+					chip.onclick = () => preview(color);
+				}
+			} catch {
+				if (id === generation) status.textContent = '写真から色を取得できませんでした';
+			}
+		};
+		select.onchange = () => { restore(); load(); };
+		toggle.onclick = () => {
+			if (!area.hidden) return close();
+			area.hidden = false;
+			toggle.textContent = '候補を閉じる';
+			load();
+		};
+		return close;
 	}
 
 	cellPhoto( cell, file, path, editing, hasText, tile = -1 ) {
@@ -1755,7 +1984,7 @@ class MandalaEngineView extends ItemView {
 		cell.style.backgroundImage = '';
 		if ( ! src ) return;
 		const shade = editing ? 'linear-gradient(var(--background-primary) 0%,transparent 180%),' :
-			hasText ? 'linear-gradient(#0009,#0009),' : '';
+			hasText ? 'linear-gradient(var(--mandala-engine-photo-shade, #0009),var(--mandala-engine-photo-shade, #0009)),' : '';
 		cell.style.backgroundImage = shade + 'url(' + JSON.stringify( src ) + ')';
 		cell.style.backgroundSize = 'cover';
 		cell.style.backgroundPosition = 'center';
@@ -1817,17 +2046,11 @@ class MandalaEngineView extends ItemView {
 					if (confirm) new Notice('保存すると公開用の写真を ' + this.plugin.sitePrefix() + 'Attachments に作成します。');
 					return;
 				}
-				const full = await this.choosePhotoScope(file,position);
+				const target = this.photoTarget(file,position);
+				const full = await this.choosePhotoScope(target,position);
 				if (full === null || this.getCurrentFile() !== file || session !== this.editingInitial || !cell.isConnected) return;
 				const path = await this.storePhoto(file,{url});
-				const key = 'mandala_' + position + '_image';
-				await this.app.fileManager.processFrontMatter(file, fm => {
-					this.plugin.ensureIndependentRole(fm);
-					fm[key] = path;
-					if (full) fm.mandala_0_full = true;
-					else if (position === 0) delete fm.mandala_0_full;
-				});
-				await this.plugin.waitForFileMetadata(file, fm => fm[key] === path);
+				await this.savePlacement(target,path,full);
 				await this.plugin.refreshViews();
 			} catch (error) {
 				console.error(error);
@@ -1921,12 +2144,26 @@ class MandalaEngineView extends ItemView {
 		const session = this.editingInitial;
 		actions.style.opacity = '1';
 		const pick = this.cellAction(actions, 'image', '背景画像を選択');
+		const settings = this.cellAction(actions, 'sliders-horizontal', '背景画像の表示設定');
+		settings.onclick = async () => {
+			if (this.choosingScope) return;
+			this.choosingScope = true;
+			try {
+				const target = this.photoTarget(file,position);
+				const scope = await this.choosePhotoScope(target,position,this.photoDraft?.scope);
+				if (scope && session === this.editingInitial) {
+					this.photoDraft = {...this.photoDraft, scope, existing:path};
+					update();
+				}
+			} finally { this.choosingScope = false; }
+		};
 		const remove = this.cellAction(actions, 'image-off', '背景画像を解除');
 		actions.style.flexWrap = 'wrap';
 		actions.style.maxWidth = '96%';
 		const update = () => {
 			describe();
 			remove.hidden = this.photoDraft?.removed || !(path || this.photoDraft?.url);
+			settings.hidden = remove.hidden || !!(position && !this.photoTarget(file,position).link);
 			this.cellPhoto(cell, file, path, true, false);
 		};
 		this.refreshPhotoPreview = update;
@@ -1963,6 +2200,7 @@ class MandalaEngineView extends ItemView {
 	async storePhoto( file, draft ) {
 		if (!draft) return undefined;
 		if (draft.removed) return '';
+		if (!draft.url && draft.scope) return draft.existing;
 		const raw = Uint8Array.from(atob(draft.url.split(',')[1]), c=>c.charCodeAt(0));
 		// Canvas JPEG encoders can include JFIF and ICC segments. Keep only image data.
 		const parts = [raw.slice(0,2)];
@@ -2011,11 +2249,12 @@ class MandalaEngineView extends ItemView {
 			return false;
 		}
 		if (this.choosingScope) return false;
-		let full = false;
-		if (position === 0 && this.photoDraft?.url && !this.photoDraft.removed) {
+		const target = this.photoTarget(file,position);
+		let full = this.photoDraft?.scope;
+		if (!full && this.photoDraft?.url && !this.photoDraft.removed) {
 			const draft = this.photoDraft;
 			this.choosingScope = true;
-			try { full = await this.choosePhotoScope(file,position); }
+			try { full = await this.choosePhotoScope(target,position,target,!!values.title); }
 			finally { this.choosingScope = false; }
 			if (full === null || draft !== this.photoDraft || this.getCurrentFile() !== file || this.editingPosition !== position) return false;
 		}
@@ -2036,24 +2275,16 @@ class MandalaEngineView extends ItemView {
 			const photo = await this.storePhoto(file,draft);
 			this.editingPosition = null;
 			if (onlyPhoto || photoChange) {
-				const key = 'mandala_'+position+'_image';
-				if (draft) {
-					await this.app.fileManager.processFrontMatter(file, fm => {
-						if (photo) {
-							this.plugin.ensureIndependentRole(fm);
-							fm[key] = photo;
-						} else delete fm[key];
-						if (full && photo) fm.mandala_0_full = true;
-						else if (position === 0) delete fm.mandala_0_full;
-					});
-					await this.plugin.waitForFileMetadata(file, fm => (fm[key] || '') === photo);
-				}
+				if (draft) await this.savePlacement(target,photo,full);
 				await this.plugin.refreshViews();
 				saved = true;
 			} else {
-				saved = position === 0
-					? await this.plugin.saveCenterCell(file,values.title,values.summary,photo,full)
-					: await this.plugin.saveCell(file,position,link,values.title,values.summary,'',photo);
+				if (position === 0) {
+					if (draft && target.slot && values.title.trim()) await this.savePlacement(target,photo,full);
+					saved = await this.plugin.saveCenterCell(file,values.title,values.summary,target.slot ? undefined : photo,full?.full);
+				} else {
+					saved = await this.plugin.saveCell(file,position,link,values.title,values.summary,'',photo,full);
+				}
 			}
 		} catch (error) { console.error(error); new Notice('保存できませんでした。画像と保存先を確認してください。'); }
 		finally { this.savingPhoto = false; }
@@ -2696,6 +2927,7 @@ class MandalaEngineView extends ItemView {
 		const palette = header.createDiv( {
 			cls: `mandala-engine-palette${ this.paletteOpen ? ' is-open' : '' }${ this.mode === 'main' && this.displayMode === 'outline' ? ' is-outline-hidden' : '' }`,
 		} );
+		let closePreview;
 		const paletteToggle = palette.createEl( 'button', {
 			cls: 'mandala-engine-palette__toggle clickable-icon',
 			attr: {
@@ -2710,6 +2942,7 @@ class MandalaEngineView extends ItemView {
 			if ( this.paletteOpen ) {
 				palette.addClass( 'is-open' );
 			} else {
+				closePreview?.();
 				palette.removeClass( 'is-open' );
 			}
 		} );
@@ -2732,6 +2965,7 @@ class MandalaEngineView extends ItemView {
 				|| target.closest( '.mandala-engine-track' )
 			) {
 				this.paletteOpen = false;
+				closePreview?.();
 				palette.removeClass( 'is-open' );
 				paletteToggle.setAttr( 'aria-expanded', 'false' );
 				return;
@@ -2801,9 +3035,29 @@ class MandalaEngineView extends ItemView {
 		} );
 
 		const rootFile = this.plugin.getMandalaRootFile( file );
+		if ( this.plugin.isMandalaStructureFile( file ) ) {
+			const pageColors = palettePanel.createDiv( 'mandala-engine-palette__custom-colors' );
+			const row = pageColors.createDiv( 'mandala-engine-palette__color-row' );
+			row.createEl( 'span', { text: 'このページの背景' } );
+			const picker = row.createEl( 'input', {
+				attr: { type: 'color', 'aria-label': 'このページの背景色' },
+			} );
+			picker.value = mandalaColors.background;
+			closePreview = this.addPhotoPalette( pageColors, container, file, backgroundImage.file, picker );
+			pageColors.createEl( 'small', {
+				text: mandalaColors.pageBackground ? 'このページ専用' : 'ルートから継承中',
+			} );
+			if ( mandalaColors.pageBackground ) {
+				const reset = pageColors.createEl( 'button', {
+					text: 'ルートの色に戻す',
+					cls: 'mandala-engine-palette__reset-colors',
+				} );
+				reset.addEventListener( 'click', () => this.plugin.setPageBackground( file, null ) );
+			}
+		}
 		const customColors = palettePanel.createDiv( 'mandala-engine-palette__custom-colors' );
 		customColors.createEl( 'label', {
-			text: 'ルートから継承する色',
+			text: 'ルート共通の色',
 			cls: 'mandala-engine-palette__section-label',
 		} );
 		const backgroundRow = customColors.createDiv( 'mandala-engine-palette__color-row' );
@@ -2814,7 +3068,7 @@ class MandalaEngineView extends ItemView {
 				'aria-label': 'マンダラの背景色',
 			},
 		} );
-		backgroundPicker.value = mandalaColors.background;
+		backgroundPicker.value = mandalaColors.rootBackground;
 		backgroundPicker.addEventListener( 'change', async () => {
 			await this.plugin.setMandalaRootColor(
 				file,
@@ -2841,7 +3095,7 @@ class MandalaEngineView extends ItemView {
 		} );
 
 		const resetColors = customColors.createEl( 'button', {
-			text: '標準色に戻す',
+			text: '共通の色を標準に戻す',
 			cls: 'mandala-engine-palette__reset-colors',
 		} );
 		resetColors.addEventListener( 'click', async () => {
@@ -3021,7 +3275,8 @@ class MandalaEngineView extends ItemView {
 		}
 
 		const grid = workspace.createDiv( 'mandala-engine-grid' );
-		const mosaic = frontmatter.mandala_0_full === true && this.plugin.getMandalaRole(file) === 'root' && frontmatter.mandala_0_image;
+		const placement = this.photoTarget(file,0);
+		const mosaic = placement.full && placement.path;
 
 		for ( const position of CELL_ORDER ) {
 			const cell = grid.createDiv( {
@@ -3063,9 +3318,9 @@ class MandalaEngineView extends ItemView {
 				const previousFile = previousPath
 					? this.app.vault.getAbstractFileByPath( previousPath )
 					: null;
-				const parentPosition = previousFile instanceof TFile
+				const parentPosition = placement.slot || (previousFile instanceof TFile
 					? this.plugin.findCellPositionLinkingTo( previousFile, file )
-					: -1;
+					: -1);
 
 				if ( this.editingPosition === 0 ) {
 					cell.addClass( 'is-editing' );
@@ -3098,7 +3353,7 @@ class MandalaEngineView extends ItemView {
 					} );
 
 					const actions = cell.createDiv( 'mandala-engine-cell__actions' );
-					this.photoControls(actions, cell, file, 0, frontmatter.mandala_0_image, this.plugin.getMandalaRole(file));
+					this.photoControls(actions, cell, file, 0, placement.path, this.plugin.getMandalaRole(file));
 					const save = this.cellAction(actions, 'check', '保存', 'mod-cta');
 					save.addEventListener( 'click', () => this.saveCurrentEditing() );
 
@@ -3177,7 +3432,7 @@ class MandalaEngineView extends ItemView {
 				}
 
 				const parent = this.plugin.getMandalaParentLink( frontmatter, file );
-				const image = this.centerImage(file, frontmatter, previousFile, parentPosition);
+				const image = placement.path;
 				if (image) this.cellPhoto(cell, file, image, false, true, mosaic ? 4 : -1);
 				if ( isRootCell ) {
 					cell.addClass( 'is-editable' );
@@ -3358,7 +3613,7 @@ class MandalaEngineView extends ItemView {
 			}
 			cell.dataset.canEdit = 'true';
 			if (mosaic) this.cellPhoto(cell, file, mosaic, false, !!linkedFile, CELL_ORDER.indexOf(position));
-			else if (frontmatter[property+'_image']) this.cellPhoto(cell, file, frontmatter[property+'_image'], false, !!linkedFile);
+			else if (!frontmatter[property+'_hidden'] && frontmatter[property+'_image']) this.cellPhoto(cell, file, frontmatter[property+'_image'], false, !!linkedFile);
 			cell.dataset.editTitle = linkedFile ? display.title : '';
 			cell.dataset.editSummary = display.summary
 				? String( display.summary )
@@ -4155,23 +4410,40 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		const cache = this.app.metadataCache.getFileCache( rootFile );
 		const frontmatter = cache && cache.frontmatter ? cache.frontmatter : {};
 		const standardColors = this.getStandardColors( resolvedTheme );
+		const page = this.app.metadataCache.getFileCache( file )?.frontmatter;
+		const pageBackground = this.getHexColor( page?.mandala_page_background_color, '' );
+		const rootColor = this.getHexColor( frontmatter.mandala_background_color, '' );
+		const rootBackground = rootColor || standardColors.background;
 		return {
-			background: this.getHexColor(
-				frontmatter.mandala_background_color,
-				standardColors.background
-			),
+			pageBackground,
+			rootBackground,
+			background: pageBackground || rootBackground,
 			cell: standardColors.cell,
 			grayCell: this.getHexColor(
 				frontmatter.mandala_gray_cell_color,
 				standardColors.grayCell
 			),
-			hasCustomBackground: Boolean(
-				this.getHexColor( frontmatter.mandala_background_color, '' )
-			),
+			hasCustomBackground: Boolean( pageBackground || rootColor ),
 			hasCustomGrayCell: Boolean(
 				this.getHexColor( frontmatter.mandala_gray_cell_color, '' )
 			),
 		};
+	}
+
+	async setPageBackground( file, value ) {
+		const color = this.getHexColor( value, '' );
+		if ( value !== null && ! color ) return new Notice( '背景色が正しくありません。' );
+		try {
+			await this.app.fileManager.processFrontMatter( file, fm => {
+				if ( color ) fm.mandala_page_background_color = color;
+				else delete fm.mandala_page_background_color;
+			} );
+			await this.waitForFileMetadata( file, fm => ( fm.mandala_page_background_color ?? '' ) === color );
+			await this.refreshViews();
+		} catch ( error ) {
+			console.error( error );
+			new Notice( 'ページの背景色を更新できませんでした。' );
+		}
 	}
 
 	async setMandalaRootColor( file, property, color ) {
@@ -4572,7 +4844,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		await this.app.fileManager.processFrontMatter( sourceFile, ( frontmatter ) => {
 			delete frontmatter[ `mandala_${ position }` ];
 			delete frontmatter[ `mandala_${ position }_type` ];
-			delete frontmatter[ `mandala_${ position }_image` ];
+			writePhoto(frontmatter, 'mandala_'+position, '', null);
 			this.setCellText(frontmatter, 'mandala_'+position);
 		} );
 		new Notice( 'Connection cleared.' );
@@ -4589,7 +4861,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		await this.app.fileManager.processFrontMatter( sourceFile, ( frontmatter ) => {
 			delete frontmatter[ `mandala_${ position }` ];
 			delete frontmatter[ `mandala_${ position }_type` ];
-			delete frontmatter[ `mandala_${ position }_image` ];
+			writePhoto(frontmatter, 'mandala_'+position, '', null);
 			this.setCellText(frontmatter, 'mandala_'+position);
 		} );
 		if ( connectionType === 'child' && linkedFile instanceof TFile ) {
@@ -4690,7 +4962,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 				await this.app.fileManager.processFrontMatter( sourceFile, ( frontmatter ) => {
 					delete frontmatter[ `mandala_${ position }` ];
 					delete frontmatter[ `mandala_${ position }_type` ];
-			delete frontmatter[ `mandala_${ position }_image` ];
+			writePhoto(frontmatter, 'mandala_'+position, '', null);
 			this.setCellText(frontmatter, 'mandala_'+position);
 				} );
 			}
@@ -4759,10 +5031,12 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 			const { [fromProperty+'_title']: title, [fromProperty+'_summary']: summary } = frontmatter;
 			this.setCellText(frontmatter, fromProperty, frontmatter[toProperty+'_title'], frontmatter[toProperty+'_summary']);
 			this.setCellText(frontmatter, toProperty, title, summary);
-			const a = fromProperty+'_image', b = toProperty+'_image';
-			const image = frontmatter[a];
-			if (frontmatter[b]) frontmatter[a]=frontmatter[b]; else delete frontmatter[a];
-			if (image) frontmatter[b]=image; else delete frontmatter[b];
+			for (const suffix of ['_image','_full','_hidden']) {
+				const a = fromProperty+suffix, b = toProperty+suffix;
+				const old = frontmatter[a];
+				if (b in frontmatter) frontmatter[a]=frontmatter[b]; else delete frontmatter[a];
+				if (old !== undefined) frontmatter[b]=old; else delete frontmatter[b];
+			}
 			const fromValue = frontmatter[ fromProperty ];
 			const toValue = frontmatter[ toProperty ];
 			const fromType = frontmatter[ fromTypeProperty ];
@@ -4811,15 +5085,17 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		const property = `mandala_${ position }`;
 		const value = frontmatter[ property ] || '';
 		const image = frontmatter[property+'_image'];
+		const scope = typeof frontmatter[property+'_full'] === 'boolean' || frontmatter[property+'_hidden']
+			? {full:!!frontmatter[property+'_full'], hidden:!!frontmatter[property+'_hidden']} : undefined;
 		if ( ! value ) {
-			return { value: '', type: '', image };
+			return { value: '', type: '', image, scope };
 		}
 		const linkedFile = this.app.metadataCache.getFirstLinkpathDest(
 			this.cleanLink( value ),
 			file.path
 		);
 		return {
-			value, image,
+			value, image, scope,
 			title: frontmatter[property+'_title'],
 			summary: frontmatter[property+'_summary'],
 			type: frontmatter[ `${ property }_type` ]
@@ -4837,8 +5113,8 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 			else this.setCellText(frontmatter, property);
 			if (snapshot.image) {
 				if (this.isSiteNote(file) !== (!!this.sitePrefix() && snapshot.image.startsWith(this.sitePrefix()))) throw Error('画像は公開範囲を越えて移動できません');
-				frontmatter[property+'_image']=snapshot.image;
-			} else delete frontmatter[property+'_image'];
+			}
+			writePhoto(frontmatter,property,snapshot.image || '',snapshot.scope);
 			if ( snapshot.value ) {
 				frontmatter[ property ] = snapshot.value;
 				frontmatter[ typeProperty ] = snapshot.type || 'reference';
@@ -5033,7 +5309,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 				if (photo) frontmatter.mandala_0_image = photo;
 				else delete frontmatter.mandala_0_image;
 				if (photo && full) frontmatter.mandala_0_full = true;
-				else delete frontmatter.mandala_0_full;
+				else frontmatter.mandala_0_full = false;
 			}
 			if ( summary ) {
 				frontmatter.mandala_summary = summary;
@@ -5082,6 +5358,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 			if (photo !== undefined) {
 				if (photo) currentFrontmatter.mandala_0_image = photo;
 				else delete currentFrontmatter.mandala_0_image;
+				currentFrontmatter.mandala_0_full = !!photo && !!full;
 			}
 			if ( summary ) {
 				currentFrontmatter.mandala_summary = summary;
@@ -5128,7 +5405,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		this.app.workspace.requestSaveLayout();
 	}
 
-	async saveCell( sourceFile, position, noteName, title, summary, connectionType = '', photo = undefined ) {
+	async saveCell( sourceFile, position, noteName, title, summary, connectionType = '', photo = undefined, scope = undefined ) {
 		const cleanName = this.cleanLink( noteName );
 		const cleanTitle = String( title || '' ).trim();
 		if ( ! cleanTitle ) {
@@ -5200,8 +5477,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 					fm[key+'_type'] = 'reference';
 					this.setCellText(fm, key, cleanTitle, localSummary);
 					if (photo !== undefined) {
-						if (photo) fm[key+'_image'] = photo;
-						else delete fm[key+'_image'];
+						writePhoto(fm,key,photo,scope);
 					}
 				});
 				await this.waitForFileMetadata(sourceFile, fm => fm[key] === link &&
@@ -5254,7 +5530,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 			this.setCellText(frontmatter, property);
 			frontmatter[ property ] = this.getMandalaLink( linkedFile );
 			if (photo !== undefined) {
-				if (photo) frontmatter[property+'_image']=photo; else delete frontmatter[property+'_image'];
+				writePhoto(frontmatter,property,photo,scope);
 			}
 			frontmatter[ typeProperty ] = resolvedConnectionType
 				|| this.getCellConnectionType( frontmatter, position, linkedFile );

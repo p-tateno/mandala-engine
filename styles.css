@@ -1472,3 +1472,9 @@
 .is-mobile .mandala-engine-cell.is-editing > .mandala-edit-kind {font-size:8px; top:3px; left:3px; padding:1px 3px}
 
 .is-mobile .mandala-engine-cell:not(.is-editing) { -webkit-touch-callout: none; -webkit-user-select: none; }
+
+@media (hover: hover) and (pointer: fine) {
+	body:not(.is-mobile) .mandala-engine-cell:hover {
+		--mandala-engine-photo-shade: transparent;
+	}
+}
