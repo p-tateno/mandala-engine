@@ -2399,7 +2399,8 @@ class MandalaEngineView extends ItemView {
 					if (draft && target.slot && values.title.trim()) await this.savePlacement(target,photo,full);
 					saved = await this.plugin.saveCenterCell(file,values.title,values.summary,target.slot ? undefined : photo,full?.full);
 				} else {
-					saved = await this.plugin.saveCell(file,position,link,values.title,values.summary,'',photo,full);
+					const titleEdited = values.title !== this.editingInitial.title;
+					saved = await this.plugin.saveCell(file,position,link,values.title,values.summary,'',photo,full,titleEdited);
 				}
 			}
 		} catch (error) { console.error(error); new Notice('保存できませんでした。画像と保存先を確認してください。'); }
@@ -5660,7 +5661,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		this.app.workspace.requestSaveLayout();
 	}
 
-	async saveCell( sourceFile, position, noteName, title, summary, connectionType = '', photo = undefined, scope = undefined ) {
+	async saveCell( sourceFile, position, noteName, title, summary, connectionType = '', photo = undefined, scope = undefined, titleEdited = false ) {
 		const cleanName = this.cleanLink( noteName );
 		const cleanTitle = String( title || '' ).trim();
 		if ( ! cleanTitle ) {
@@ -5741,6 +5742,21 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 						writePhoto(fm,key,photo,scope);
 					}
 				});
+				// A dropped file's fallback name is not an explicitly edited title.
+				if (titleEdited && linkedFile !== sourceFile && linkedFile.extension === 'md') {
+					const hasTitle = fm => String(fm?.mandala_title ?? '').trim() !== '';
+					if (!hasTitle(this.app.metadataCache.getFileCache(linkedFile)?.frontmatter)) {
+						try {
+							await this.app.fileManager.processFrontMatter(linkedFile, fm => {
+								if (!hasTitle(fm)) fm.mandala_title = cleanTitle;
+							});
+							await this.waitForFileMetadata(linkedFile, hasTitle);
+						} catch (error) {
+							console.error(error);
+							new Notice('セルの表示名は保存しましたが、参照先のタイトルを設定できませんでした。');
+						}
+					}
+				}
 				await this.waitForFileMetadata(sourceFile, fm => fm[key] === link &&
 					fm[key+'_title'] === cleanTitle && fm[key+'_summary'] === localSummary);
 				await this.refreshViews();
