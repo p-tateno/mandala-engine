@@ -1,4 +1,5 @@
 const {
+	getFrontMatterInfo, parseYaml,
 	ItemView,
 	Menu,
 	Modal,
@@ -204,6 +205,56 @@ class MandalaEngineSettingTab extends PluginSettingTab {
 						await this.plugin.setStandardColor( settingKey, value );
 					} );
 			} );
+	}
+}
+
+function cellHeading(cell, text) {
+	const heading = cell.createEl('h3', { text: text.replace(/<br\s*\/?>/gi, '\n') });
+	heading.style.whiteSpace = 'pre-line';
+	return heading;
+}
+
+class PublishTreeModal extends Modal {
+	constructor(plugin, root) {
+		super(plugin.app);
+		this.plugin = plugin;
+		this.root = root;
+	}
+
+	async onOpen() {
+		const el = this.contentEl;
+		el.addClass('mandala-publish-tree');
+		this.titleEl.setText('マンダラ全体の公開設定');
+		const status = el.createEl('p', {text: '子ノートを確認中…'});
+		try {
+			const plan = await this.plugin.publishTree(this.root);
+			const count = plan.filter(item => item.flag === true).length;
+			status.setText(this.root.path + ' とその子孫、計' + plan.length + '件（公開対象 ' + count + '件、非公開・未設定 ' + (plan.length-count) + '件）');
+			el.createEl('p', {text:'参照先は含みません。設定は次のPublishで反映されます。'});
+			const details = el.createEl('details');
+			details.createEl('summary', {text:'対象ノートを確認'});
+			for (const item of plan) details.createEl('div', {text:item.path});
+			const actions = new Setting(el);
+			for (const flag of [true,false]) {
+				const label = flag ? 'すべて公開対象にする' : 'すべて非公開にする';
+				const changes = plan.filter(item => item.flag !== flag).length;
+				actions.addButton(b => b.setButtonText(label).setDisabled(!changes).onClick(() => {
+					actions.settingEl.remove();
+					el.createEl('p', {text: label + '（変更 ' + changes + '件）' + (flag ? '' : '。公開済みのページが含まれると、安全のため次のPublishが停止します。')});
+					const confirm = new Setting(el);
+					confirm.addButton(c => c.setButtonText('キャンセル').onClick(() => this.close()));
+					confirm.addButton(c => c.setButtonText('変更を確定').setCta().onClick(async () => {
+						confirm.settingEl.remove();
+						status.setText('変更中…');
+						try {
+							await this.plugin.applyPublishTree(this.root, plan, flag);
+							new Notice(changes + '件の公開設定を変更しました。Webサイトはまだ変更されていません。');
+							this.close();
+						} catch (error) { status.setText(error.message); new Notice(error.message); }
+					}));
+				}));
+			}
+		} catch (error) { status.setText(error.message); }
 	}
 }
 
@@ -717,7 +768,7 @@ class MandalaExplorerView extends ItemView {
 			setIcon( icon, 'file-text' );
 		}
 		const title = row.createEl( 'span', {
-			text: entry.cellText?.title ?? this.plugin.getMandalaTitle( file ),
+			text: (entry.cellText?.title ?? this.plugin.getMandalaTitle( file )).replace(/<br\s*\/?>/gi, ' '),
 			cls: 'mandala-explorer__title',
 		} );
 		if ( repeated ) {
@@ -1037,7 +1088,7 @@ class MandalaEngineView extends ItemView {
 		}
 
 		const titleOptions = {
-			text: entry.cellText?.title ?? this.plugin.getMandalaTitle( file ),
+			text: (entry.cellText?.title ?? this.plugin.getMandalaTitle( file )).replace(/<br\s*\/?>/gi, ' '),
 			cls: `mandala-engine-outline__title${ expandable ? ' is-expandable' : '' } is-mandala-navigable`,
 		};
 		const title = expandable
@@ -1645,7 +1696,7 @@ class MandalaEngineView extends ItemView {
 		if ( ! ( file instanceof TFile ) ) {
 			return null;
 		}
-		const title = cell.createEl( 'h3', { text } );
+		const title = cellHeading(cell, text);
 		this.createMarkdownOpenButton( cell, file );
 		return title;
 	}
@@ -3104,6 +3155,11 @@ class MandalaEngineView extends ItemView {
 			const row = palettePanel.createDiv('mandala-engine-palette__color');
 			const button = row.createEl('button', { text: '子ノートの保存先', type: 'button' });
 			button.addEventListener('click', () => new ChildFolderModal(this.plugin, file).open());
+			if (this.plugin.isSiteNote(file)) {
+				const group = palettePanel.createDiv('mandala-engine-palette__color');
+				const publish = group.createEl('button', { type:'button', text:'マンダラ全体の公開設定' });
+				publish.onclick = () => new PublishTreeModal(this.plugin, file).open();
+			}
 			const value = this.plugin.folderSetting(file);
 			row.createEl('small', { text: value === undefined ? '標準（Mandala）' :
 				value === '.' ? 'このノートと同じフォルダ' : String(value) });
@@ -3490,7 +3546,7 @@ class MandalaEngineView extends ItemView {
 					continue;
 				}
 
-				cell.createEl( 'h3', { text: this.plugin.getMandalaTitle( file ) } );
+				cellHeading(cell, this.plugin.getMandalaTitle( file ));
 				if ( summary ) {
 					cell.createEl( 'p', {
 						text: String( summary ),
@@ -3669,7 +3725,7 @@ class MandalaEngineView extends ItemView {
 						display.title
 					);
 				} else {
-					cell.createEl( 'h3', { text: display.title } );
+					cellHeading(cell, display.title);
 				}
 				if ( display.summary ) {
 					const linkedSummary = String( display.summary );
@@ -4793,7 +4849,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 	}
 
 	getSafeFilePart( value, maxLength = 70 ) {
-		const safe = String( value || '' )
+		const safe = String( value || '' ).replace(/<br\s*\/?>/gi, '')
 			.replace( /[\\/:*?"<>|#[\]]/g, '-' )
 			.replace( /\s+/g, ' ' )
 			.trim()
@@ -4810,6 +4866,78 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 	isSiteNote( file ) {
 		const prefix = this.sitePrefix();
 		return !!prefix && file instanceof TFile && file.path.startsWith( prefix );
+	}
+
+	async publishTree(root) {
+		const plan = [], seen = new Set();
+		const {vault} = this.app;
+		const visit = async (file, parent) => {
+			if (!this.isSiteNote(file) || file.extension !== 'md' || seen.has(file.path))
+				throw Error('公開範囲、重複または循環を確認してください。' + (file?.path || ''));
+			const path = file.path;
+			seen.add(path);
+			const before = await vault.read(file);
+			const {frontmatter, exists} = getFrontMatterInfo(before);
+			const meta = exists && parseYaml(frontmatter);
+			const link = f => '[[' + f.path.slice(0,-3).normalize('NFC') + ']]';
+			if (!meta || meta.mandala_role !== (parent ? 'child' : 'root') ||
+				(parent ? String(meta.mandala_parent).normalize('NFC') !== link(parent) : meta.mandala_parent) ||
+				('publish' in meta && typeof meta.publish !== 'boolean'))
+				throw Error('親子関係または公開設定を確認してください。' + path);
+			plan.push({file,path,before,flag:meta.publish});
+			for (let i=1; i<=8; i++) {
+				const k = 'mandala_' + i;
+				if (meta[k+'_type'] !== 'child') continue;
+				const value = String(meta[k] || '').normalize('NFC');
+				const child = vault.getAbstractFileByPath(this.cleanLink(value) + '.md');
+				if (!(child instanceof TFile) || value !== link(child))
+					throw Error('子ノートが見つかりません。' + path + ' / ' + k);
+				await visit(child, file);
+			}
+		};
+		await visit(root, null);
+		return plan;
+	}
+
+	async applyPublishTree(root, plan, flag) {
+		const fresh = await this.publishTree(root);
+		const stale = '対象が変わりました。設定画面を開き直してください。';
+		if (plan.length !== fresh.length || fresh.some((item,i) => item.path !== plan[i].path || item.before !== plan[i].before))
+			throw Error(stale);
+		const changed = [];
+		try {
+			for (const item of fresh) {
+				if (item.flag === flag) continue;
+				const {file,path,before} = item;
+				await this.app.vault.process(file, text => {
+					if (file.path !== path || text !== before) throw Error(stale);
+					const info = getFrontMatterInfo(text);
+					const key = /^publish:[ \t]*(?:true|false)[ \t]*(?=#|\r?$)/gm;
+					const lines = info.frontmatter;
+					const updated = item.flag === undefined
+						? 'publish: ' + flag + (text.includes('\r\n') ? '\r\n' : '\n') + lines
+						: lines.replace(key, match => match.replace(/true|false/i, String(flag)));
+					if (parseYaml(updated).publish !== flag || (item.flag !== undefined && (lines.match(key)||[]).length !== 1))
+						throw Error('publish の書式を確認してください。' + path);
+					const start = text.indexOf(lines);
+					if (start < 0) throw Error(stale);
+					item.after = text.slice(0,start) + updated + text.slice(start + lines.length);
+					return item.after;
+				});
+				changed.push(item);
+			}
+		} catch (error) {
+			const failed = [];
+			for (const item of changed.reverse()) {
+				try {
+					await this.app.vault.process(item.file, text => {
+						if (text !== item.after) throw Error(stale);
+						return item.before;
+					});
+				} catch { failed.push(item.path); }
+			}
+			throw Error(error.message + (failed.length ? ' 復元できなかったノート：' + failed.join('、') : ' 変更は取り消しました。'));
+		}
 	}
 
 	folderSetting(root) {

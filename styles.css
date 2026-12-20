@@ -1478,3 +1478,20 @@
 		--mandala-engine-photo-shade: transparent;
 	}
 }
+
+.is-mobile .mandala-publish-tree {
+	overflow-wrap: anywhere;
+}
+.is-mobile .mandala-publish-tree details {
+	max-height: 32dvh;
+	overflow-y: auto;
+}
+.is-mobile .mandala-publish-tree .setting-item-control {
+	flex-direction: column;
+	width: 100%;
+}
+.is-mobile .mandala-publish-tree .setting-item-control button {
+	width: 100%;
+	min-height: 44px;
+	white-space: normal;
+}
