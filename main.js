@@ -119,7 +119,7 @@ class MandalaEngineSettingTab extends PluginSettingTab {
 			.map(f => f.path).sort();
 		new Setting(containerEl)
 			.setName('公開用フォルダ')
-			.setDesc('指定したフォルダとその配下を公開用と表示します。新しい子ノートは配下の Mandala に、写真は Attachments に保存します。設定だけでは公開されません。変更後は再読み込みしてください。')
+			.setDesc('指定したフォルダとその配下を公開用と表示します。子ノートの標準保存先は配下の Mandala です。ルートごとに変更できます。写真は Attachments に保存します。設定だけでは公開されません。変更後は再読み込みしてください。')
 			.addDropdown(dropdown => {
 				dropdown.addOption('', '指定しない');
 				const current = this.plugin.settings.publicFolder;
@@ -204,6 +204,71 @@ class MandalaEngineSettingTab extends PluginSettingTab {
 						await this.plugin.setStandardColor( settingKey, value );
 					} );
 			} );
+	}
+}
+
+class ChildFolderModal extends Modal {
+	constructor(plugin, root) {
+		super(plugin.app);
+		this.plugin = plugin;
+		this.root = root;
+	}
+
+	onOpen() {
+		const { plugin, root, contentEl } = this;
+		const value = plugin.folderSetting(root);
+		const prefix = plugin.isSiteNote(root) ? plugin.sitePrefix() : '';
+		this.titleEl.setText('子ノートの保存先');
+		contentEl.createEl('p', { text: 'このルートから新しく作る子・孫に適用します。既存のノートは移動しません。' });
+		const mode = contentEl.createEl('select', { attr: { 'aria-label': '保存方法' } });
+		for (const [key, label] of [['default','標準（Mandala）'], ['same','このノートと同じフォルダ'], ['path','フォルダを指定']]) {
+			mode.createEl('option', { value: key, text: label });
+		}
+		mode.value = value === undefined ? 'default' : value === '.' ? 'same' : 'path';
+		const custom = contentEl.createDiv();
+		const list = custom.createEl('select', { attr: { 'aria-label': '既存のフォルダ' } });
+		list.createEl('option', { value: '', text: 'フォルダを選択' });
+		const paths = [];
+		for (const item of plugin.app.vault.getAllLoadedFiles()) {
+			if (!(item instanceof TFolder) || !item.path.startsWith(prefix)) continue;
+			const path = item.path.slice(prefix.length);
+			if (!path) continue;
+			try {
+				if (plugin.resolveChildFolder(root, path) === item.path) paths.push(path);
+			} catch { /* Outside this root's permitted folders. */ }
+		}
+		for (const path of paths.sort((a,b) => a.localeCompare(b,'ja'))) {
+			list.createEl('option', { value: path, text: path });
+		}
+		const create = custom.createEl('button', { type: 'button', text: '新規作成' });
+		const input = custom.createEl('input', { type: 'text', placeholder: 'サンプル/作品名',
+			attr: { 'aria-label': '保存先の相対パス' } });
+		input.value = mode.value === 'path' ? String(value) : '';
+		for (const field of [mode,list,input]) field.style.width = '100%';
+		list.onchange = () => { input.value = list.value; };
+		create.onclick = () => {
+			input.value = list.value ? list.value + '/' : '';
+			list.value = '';
+			input.focus();
+		};
+		input.oninput = () => { list.value = ''; };
+		custom.createEl('p', { text: '新規作成する場合は、' + (prefix || 'Vault直下') + ' からのパスを入力してください。保存時に作成します。' });
+		const update = () => { custom.hidden = mode.value !== 'path'; };
+		mode.onchange = update;
+		update();
+		if (prefix) contentEl.createEl('small', { text: '公開用の専用フォルダを変更する場合、既存の子ノートが旧フォルダに残っているとPublishで確認が必要になります。' });
+		new Setting(contentEl).addButton(b => b.setButtonText('キャンセル').onClick(() => this.close()))
+			.addButton(b => b.setButtonText('保存').setCta().onClick(async () => {
+				b.setDisabled(true);
+				try {
+					const next = mode.value === 'default' ? undefined : mode.value === 'same' ? '.' : input.value.trim();
+					await plugin.setChildFolder(root, next);
+					this.close();
+				} catch (error) {
+					new Notice(error.message);
+					b.setDisabled(false);
+				}
+			}));
 	}
 }
 
@@ -3035,6 +3100,14 @@ class MandalaEngineView extends ItemView {
 		} );
 
 		const rootFile = this.plugin.getMandalaRootFile( file );
+		if (rootFile === file && this.plugin.getMandalaRole(file) === 'root') {
+			const row = palettePanel.createDiv('mandala-engine-palette__color');
+			const button = row.createEl('button', { text: '子ノートの保存先', type: 'button' });
+			button.addEventListener('click', () => new ChildFolderModal(this.plugin, file).open());
+			const value = this.plugin.folderSetting(file);
+			row.createEl('small', { text: value === undefined ? '標準（Mandala）' :
+				value === '.' ? 'このノートと同じフォルダ' : String(value) });
+		}
 		if ( this.plugin.isMandalaStructureFile( file ) ) {
 			const pageColors = palettePanel.createDiv( 'mandala-engine-palette__custom-colors' );
 			const row = pageColors.createDiv( 'mandala-engine-palette__color-row' );
@@ -4739,23 +4812,77 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		return !!prefix && file instanceof TFile && file.path.startsWith( prefix );
 	}
 
-	mandalaFolderFor( sourceFile ) {
-		return this.isSiteNote( sourceFile ) ? this.sitePrefix() + MANDALA_FOLDER : MANDALA_FOLDER;
+	folderSetting(root) {
+		return this.app.metadataCache.getFileCache(root)?.frontmatter?.mandala_folder;
 	}
 
-	isInMandalaFolder( file ) {
-		return file instanceof TFile && file.parent?.path === this.mandalaFolderFor( file );
+	resolveChildFolder(root, value) {
+		const site = this.isSiteNote(root);
+		const prefix = site ? this.sitePrefix() : '';
+		if (value === undefined) value = MANDALA_FOLDER;
+		if (value === '.') {
+			const parent = root.path.split('/').slice(0,-1).join('/');
+			if (parent === prefix.slice(0,-1)) return parent;
+			value = parent.slice(prefix.length);
+		}
+		const invalid = '保存先はフォルダ名を / で区切って指定してください。';
+		if (typeof value !== 'string' || !value || /[\\:*?"<>|#%[\]^\x00-\x1f]/.test(value) ||
+			value.split('/').some(p => !p || p.trim() !== p || p.startsWith('.') || p.endsWith('.') ||
+				p === '~' || (site && /^(private|templates|node_modules)$/i.test(p)))) throw new Error(invalid);
+		const path = prefix + value;
+		const fold = s => s.normalize('NFC').toLowerCase();
+		const publicPath = fold(this.sitePrefix());
+		if (!site && publicPath && fold(path + '/').startsWith(publicPath)) {
+			throw new Error('個人用の保存先に公開フォルダは選べません。');
+		}
+		return path;
 	}
 
-	async ensureMandalaFolder( folderPath = MANDALA_FOLDER ) {
-		const existing = this.app.vault.getAbstractFileByPath( folderPath );
-		if ( existing instanceof TFolder ) {
-			return existing;
+	async setChildFolder(root, value) {
+		if (this.getMandalaRole(root) !== 'root') throw new Error('ルートで設定してください。');
+		const path = this.resolveChildFolder(root, value);
+		if (value !== undefined) await this.ensureMandalaFolder(path);
+		await this.app.fileManager.processFrontMatter(root, fm => {
+			if (value === undefined) delete fm.mandala_folder;
+			else {
+				this.ensureIndependentRole(fm);
+				fm.mandala_folder = value;
+			}
+		});
+		if (!await this.waitForFileMetadata(root, fm => fm.mandala_folder === value)) {
+			throw new Error('設定の反映を待っています。保存先を確認してから子ノートを作成してください。');
 		}
-		if ( existing ) {
-			throw new Error( `「${ folderPath }」というファイルが既にあります。` );
+		await this.refreshViews();
+	}
+
+	mandalaFolderFor(sourceFile) {
+		const root = this.getMandalaRootFile(sourceFile);
+		if (this.getMandalaRole(root) !== 'root' || this.isSiteNote(root) !== this.isSiteNote(sourceFile)) {
+			throw new Error('保存先を決められません。親ノートのリンクと公開範囲を確認してください。');
 		}
-		return this.app.vault.createFolder( folderPath );
+		return this.resolveChildFolder(root, this.folderSetting(root));
+	}
+
+	isInMandalaFolder(file) {
+		if (!(file instanceof TFile)) return false;
+		const parent = file.path.split('/').slice(0,-1).join('/');
+		try {
+			return parent === this.resolveChildFolder(file, undefined) || parent === this.mandalaFolderFor(file);
+		}
+		catch { return false; }
+	}
+
+	async ensureMandalaFolder(folderPath) {
+		let folder = this.app.vault.getRoot();
+		if (!folderPath) return folder;
+		let path = '';
+		for (const part of folderPath.split('/')) {
+			path = path ? path + '/' + part : part;
+			const existing = this.app.vault.getAbstractFileByPath(path);
+			if (existing && !(existing instanceof TFolder)) throw new Error('同名のファイルがあります。' + path);
+			folder = existing || await this.app.vault.createFolder(path);
+		}
+		return folder;
 	}
 
 	getAvailableMandalaPath( file, title, date = '', folderPath = MANDALA_FOLDER ) {
@@ -4764,10 +4891,11 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 			? String( date )
 			: '';
 		const base = cleanDate ? `${ titlePart } ${ cleanDate }` : titlePart;
-		let path = `${ folderPath }/${ base }.md`;
+		const prefix = folderPath ? folderPath + '/' : '';
+		let path = `${ prefix }${ base }.md`;
 		let suffix = 2;
 		while ( path !== file?.path && this.app.vault.getAbstractFileByPath( path ) ) {
-			path = `${ folderPath }/${ base } ${ suffix }.md`;
+			path = `${ prefix }${ base } ${ suffix }.md`;
 			suffix += 1;
 		}
 		return path;
@@ -4799,7 +4927,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		if ( this.isSiteNote( file ) ) {
 			return file;
 		}
-		await this.ensureMandalaFolder();
+
 		const oldPath = file.path;
 		const datedName = file.basename.match(
 			/\s(\d{4}-\d{2}-\d{2})(?: \d+)?$/
@@ -4807,7 +4935,8 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		const newPath = this.getAvailableMandalaPath(
 			file,
 			title,
-			datedName ? datedName[ 1 ] : ''
+			datedName ? datedName[ 1 ] : '',
+			file.path.split('/').slice(0,-1).join('/')
 		);
 		if ( newPath !== oldPath ) {
 			await this.app.fileManager.renameFile( file, newPath );
@@ -5247,9 +5376,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 				return;
 			}
 			frontmatter.mandala_role = 'child';
-			frontmatter.mandala_parent = this.isSiteNote( newParentFile )
-				? this.getMandalaLink( newParentFile )
-				: `[[${ newParentFile.basename }]]`;
+			frontmatter.mandala_parent = this.getMandalaLink(newParentFile);
 		} );
 	}
 
@@ -5430,8 +5557,14 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		}
 		if ( ! linkedFile ) {
 			resolvedConnectionType = 'child';
-			const folder = this.mandalaFolderFor( sourceFile );
-			await this.ensureMandalaFolder( folder );
+			let folder;
+			try {
+				folder = this.mandalaFolderFor(sourceFile);
+				await this.ensureMandalaFolder(folder);
+			} catch (error) {
+				new Notice('子ノートを作成できません。' + error.message);
+				return false;
+			}
 			const createdDate = this.getLocalDate();
 			const newPath = this.getAvailableMandalaPath(
 				null,
