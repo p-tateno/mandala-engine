@@ -214,6 +214,70 @@ function cellHeading(cell, text) {
 	return heading;
 }
 
+class CreateMandalaModal extends Modal {
+	constructor(view, source, position, values = {}) {
+		super(view.app);
+		this.view = view;
+		this.source = source;
+		this.path = source.path;
+		this.position = position;
+		this.values = values;
+		this.session = view.editingInitial;
+	}
+
+	onOpen() {
+		const {view, source, position, contentEl: el} = this;
+		this.titleEl.setText('新しいマンダラフォルダを作成');
+		const input = el.createEl('input', {type:'text', placeholder:'例：マンダラ', attr:{'aria-label':'マンダラフォルダの名前'}});
+		input.style.width = '100%';
+		input.value = this.values.title || '';
+		const preview = el.createEl('p');
+		const update = () => preview.setText('作成先　' + this.path.slice(0,this.path.lastIndexOf('/')+1) + (input.value.trim() || '名前') + '/index.md');
+		input.oninput = update;
+		update();
+		el.createEl('p', {text:'子ノートもこのフォルダに保存します。' + (view.plugin.isSiteNote(source) ? '公開設定はオフです。' : '')});
+		const error = el.createEl('p', {attr:{role:'alert'}});
+		const actions = new Setting(el);
+		const submit = async () => {
+			if (this.busy) return;
+			this.busy = true;
+			input.disabled = true;
+			actions.settingEl.hidden = true;
+			try {
+				if (source.path !== this.path || view.getCurrentFile() !== source || view.editingInitial !== this.session)
+					throw Error('編集対象が変わりました。セルを開き直してください。');
+				await view.plugin.createMandalaAt(source,position,input.value,this.values.summary);
+			} catch (e) {
+				error.setText(e.message);
+				this.busy = false;
+				actions.settingEl.hidden = false;
+				input.disabled = false;
+				input.focus();
+				return;
+			}
+			this.close();
+			if (this.session && view.editingInitial === this.session) {
+				view.editingPosition = null;
+				view.editingInitial = null;
+				view.mobileEditingOrigin = null;
+				view.editMode = false;
+			}
+			new Notice('マンダラフォルダを作成しました：' + input.value.trim());
+			await view.plugin.refreshViews();
+		};
+		actions.addButton(b => b.setButtonText('キャンセル').onClick(() => this.close()));
+		actions.addButton(b => b.setButtonText('作成').setCta().onClick(submit));
+		input.onkeydown = event => {
+			if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
+				event.preventDefault();
+				event.stopPropagation();
+				void submit();
+			}
+		};
+		input.focus();
+	}
+}
+
 class PublishTreeModal extends Modal {
 	constructor(plugin, root) {
 		super(plugin.app);
@@ -1568,6 +1632,10 @@ class MandalaEngineView extends ItemView {
 			});
 		});
 		action('編集', 'pencil', () => this.beginEditingFromCell(cell));
+		if (!linkedFile && !snapshot.value && !snapshot.image) {
+			action('新しいマンダラフォルダを作成', 'folder-plus', () =>
+				new CreateMandalaModal(this, file, position).open());
+		}
 		if (linkedFile || snapshot.image) {
 			action('移動', 'move', () => this.startMobileTouchGesture(cell, file, position, linkedFile));
 		}
@@ -2810,6 +2878,7 @@ class MandalaEngineView extends ItemView {
 			if ( event.isComposing || event.keyCode === 229 ) {
 				return;
 			}
+			if (event.target?.closest?.('.modal-container')) return;
 			if ( event.key === 'Escape' && this.draggedCell ) {
 				event.preventDefault();
 				this.clearCellDrag();
@@ -3699,6 +3768,15 @@ class MandalaEngineView extends ItemView {
 				const save = this.cellAction(actions, 'check', '保存', 'mod-cta');
 				save.addEventListener( 'click', () => this.saveCurrentEditing() );
 
+				if (!link && !frontmatter[property+'_image']) {
+					const create = this.cellAction(actions, 'folder-plus', '新しいマンダラフォルダを作成');
+					create.onclick = () => {
+						if (this.loadingPhoto || this.photoDraft || this.savingPhoto)
+							return new Notice('画像の編集を終えてから作成してください。');
+						new CreateMandalaModal(this, file, position, this.getEditorValues() || {}).open();
+					};
+				}
+
 				if ( linkedFile ) {
 					const remove = this.cellAction(actions, 'trash-2', 'セルを削除');
 					remove.addEventListener( 'click', () => {
@@ -3711,6 +3789,17 @@ class MandalaEngineView extends ItemView {
 				continue;
 			}
 
+			if (!link && !frontmatter[property+'_image']) {
+				cell.addEventListener('contextmenu', event => {
+					if (this.editingPosition !== null || cell.closest('.is-mobile')) return;
+					event.preventDefault();
+					event.stopPropagation();
+					const menu = new Menu();
+					menu.addItem(item => item.setTitle('新しいマンダラフォルダを作成').setIcon('folder-plus')
+						.onClick(() => new CreateMandalaModal(this, file, position).open()));
+					menu.showAtMouseEvent(event);
+				});
+			}
 			this.registerCellReorder( cell, file, position, linkedFile );
 
 			if ( linkedFile ) {
@@ -4867,6 +4956,57 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 	isSiteNote( file ) {
 		const prefix = this.sitePrefix();
 		return !!prefix && file instanceof TFile && file.path.startsWith( prefix );
+	}
+
+	async createMandalaAt(source, position, input, summary = '') {
+		const name = input.trim().normalize('NFC');
+		if (!name || name.includes('/') || !Number.isInteger(position) || position < 1 || position > 8)
+			throw Error('フォルダ名として使える名前を1つ入力してください。');
+		const sourcePath = source.path;
+		const site = this.isSiteNote(source);
+		const prefix = site ? this.sitePrefix() : '';
+		const parent = sourcePath.slice(prefix.length);
+		const folder = this.resolveChildFolder(source, parent.slice(0,parent.lastIndexOf('/')+1) + name);
+		const {vault,fileManager} = this.app;
+		const key = 'mandala_' + position;
+		const check = fm => {
+			if (source.path !== sourcePath || vault.getAbstractFileByPath(sourcePath) !== source ||
+				fm[key] || fm[key+'_image'] || fm[key+'_type'])
+				throw Error('空のセルを選び直してください。');
+		};
+		check(this.app.metadataCache.getFileCache(source)?.frontmatter || {});
+		if (vault.getAbstractFileByPath(folder) || await vault.adapter.exists(folder))
+			throw Error('同じ名前のフォルダまたはファイルがあります。別の名前を入力してください。');
+		const body = [
+			'---', 'created: ' + this.getLocalDate(), 'mandala_role: root',
+			'mandala_title: ' + JSON.stringify(name), 'mandala_theme: inherit',
+			'mandala_color_mode: inherit', 'mandala_folder: .', 'categories:', '  - "[[Mandala]]"',
+			...(site ? ['publish: false'] : []), '---', ''
+		].join('\n');
+		const dir = await vault.createFolder(folder);
+		let target;
+		try {
+			target = await vault.create(folder + '/index.md', body);
+			await fileManager.processFrontMatter(source, fm => {
+				check(fm);
+				this.ensureIndependentRole(fm);
+				fm[key] = this.getMandalaLink(target);
+				fm[key+'_type'] = 'reference';
+				this.setCellText(fm, key, name, summary);
+			});
+		} catch (error) {
+			// Never remove an existing folder or user edits during cleanup.
+			if (target && target.parent === dir && await vault.read(target) === body)
+				await vault.delete(target);
+			if (!dir.children.length && vault.getAbstractFileByPath(folder) === dir)
+				await vault.delete(dir);
+			throw error;
+		}
+		await Promise.all([
+			this.waitForFileMetadata(source, fm => fm[key] === this.getMandalaLink(target)),
+			this.waitForFileMetadata(target, fm => fm.mandala_title === name),
+		]);
+		return target;
 	}
 
 	async publishTree(root) {
