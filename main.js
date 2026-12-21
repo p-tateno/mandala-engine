@@ -208,6 +208,44 @@ class MandalaEngineSettingTab extends PluginSettingTab {
 	}
 }
 
+function paletteSections(panel, view, file, stopPreview) {
+	const sections = {};
+	if (view.paletteFile !== file) {
+		view.paletteFile = file;
+		view.paletteSection = null;
+	}
+	const update = () => {
+		for (const [key, body] of Object.entries(sections)) {
+			const expanded = key === view.paletteSection;
+			body.hidden = !expanded;
+			body.previousElementSibling.setAttr('aria-expanded', String(expanded));
+		}
+	};
+	for (const [key, name, icon] of [
+		['appearance', '外観と配色', 'palette'],
+		['background', '背景色と写真', 'image'],
+		['folder', 'フォルダと一覧', 'folder'],
+		['publish', '公開設定', 'globe'],
+	]) {
+		const group = panel.createDiv('mandala-option-group');
+		const toggle = group.createEl('button', {type:'button', cls:'mandala-option-toggle'});
+		setIcon(toggle.createEl('span'), icon);
+		toggle.createEl('span', {text:name});
+		setIcon(toggle.createEl('span', {cls:'mandala-option-chevron'}), 'chevron-right');
+		sections[key] = group.createDiv('mandala-option-body');
+		toggle.onclick = () => {
+			if (view.paletteSection === 'background') stopPreview();
+			view.paletteSection = view.paletteSection === key ? null : key;
+			update();
+			panel.scrollTop = 0;
+			if (toggle.offsetTop + toggle.offsetHeight > panel.clientHeight)
+				panel.scrollTop = toggle.offsetTop;
+		};
+	}
+	update();
+	return sections;
+}
+
 function cellHeading(cell, text) {
 	const heading = cell.createEl('h3', { text: text.replace(/<br\s*\/?>/gi, '\n') });
 	heading.style.whiteSpace = 'pre-line';
@@ -3173,7 +3211,7 @@ class MandalaEngineView extends ItemView {
 		const paletteToggle = palette.createEl( 'button', {
 			cls: 'mandala-engine-palette__toggle clickable-icon',
 			attr: {
-				'aria-label': 'Mandala options',
+				'aria-label': 'マンダラの設定',
 				'aria-expanded': this.paletteOpen ? 'true' : 'false',
 			},
 		} );
@@ -3236,7 +3274,8 @@ class MandalaEngineView extends ItemView {
 			this.registerBackgroundImageDrop( container, file );
 		}
 
-		const themeControl = palettePanel.createDiv( 'mandala-engine-palette__color' );
+		const sections = paletteSections(palettePanel, this, file, () => closePreview?.());
+		const themeControl = sections.appearance.createDiv( 'mandala-engine-palette__color' );
 		themeControl.createEl( 'label', { text: '外観' } );
 		const themeSelect = themeControl.createEl( 'select' );
 		for ( const [ value, label ] of [
@@ -3255,7 +3294,7 @@ class MandalaEngineView extends ItemView {
 			text: `表示: ${ this.plugin.getThemeModeLabel( effectiveThemeMode, resolvedTheme ) }`,
 		} );
 
-		const colorControl = palettePanel.createDiv( 'mandala-engine-palette__color' );
+		const colorControl = sections.appearance.createDiv( 'mandala-engine-palette__color' );
 		colorControl.createEl( 'label', {
 			text: 'セルの配色',
 		} );
@@ -3276,20 +3315,13 @@ class MandalaEngineView extends ItemView {
 			text: `表示: ${ this.plugin.getColorModeLabel( effectiveColorMode ) }`,
 		} );
 
-		if (file.name === 'index.md' && this.plugin.isSiteNote(file) && file.path !== this.plugin.sitePrefix() + 'index.md') {
-			this.plugin.addFolderListOption(palettePanel, file);
-		}
-		if (file.name === 'index.md') {
-			this.plugin.addFolderListOption(palettePanel, file, true);
-		}
-
 		const rootFile = this.plugin.getMandalaRootFile( file );
 		if (rootFile === file && this.plugin.getMandalaRole(file) === 'root') {
-			const row = palettePanel.createDiv('mandala-engine-palette__color');
+			const row = sections.folder.createDiv('mandala-engine-palette__color');
 			const button = row.createEl('button', { text: '子ノートの保存先', type: 'button' });
 			button.addEventListener('click', () => new ChildFolderModal(this.plugin, file).open());
 			if (this.plugin.isSiteNote(file)) {
-				const group = palettePanel.createDiv('mandala-engine-palette__color');
+				const group = sections.publish.createDiv('mandala-engine-palette__color');
 				const publish = group.createEl('button', { type:'button', text:'マンダラ全体の公開設定' });
 				publish.onclick = () => new PublishTreeModal(this.plugin, file).open();
 			}
@@ -3298,7 +3330,7 @@ class MandalaEngineView extends ItemView {
 				value === '.' ? 'このノートと同じフォルダ' : String(value) });
 		}
 		if ( this.plugin.isMandalaStructureFile( file ) ) {
-			const pageColors = palettePanel.createDiv( 'mandala-engine-palette__custom-colors' );
+			const pageColors = sections.background.createDiv( 'mandala-engine-palette__custom-colors' );
 			const row = pageColors.createDiv( 'mandala-engine-palette__color-row' );
 			row.createEl( 'span', { text: 'このページの背景' } );
 			const picker = row.createEl( 'input', {
@@ -3317,7 +3349,7 @@ class MandalaEngineView extends ItemView {
 				reset.addEventListener( 'click', () => this.plugin.setPageBackground( file, null ) );
 			}
 		}
-		const customColors = palettePanel.createDiv( 'mandala-engine-palette__custom-colors' );
+		const customColors = sections.background.createDiv( 'mandala-engine-palette__custom-colors' );
 		customColors.createEl( 'label', {
 			text: 'ルート共通の色',
 			cls: 'mandala-engine-palette__section-label',
@@ -3367,7 +3399,7 @@ class MandalaEngineView extends ItemView {
 			text: `保存先: ${ this.plugin.getMandalaTitle( rootFile ) }`,
 		} );
 
-		const backgroundImageControl = palettePanel.createDiv(
+		const backgroundImageControl = sections.background.createDiv(
 			'mandala-engine-palette__background-image'
 		);
 		backgroundImageControl.createEl( 'label', {
@@ -3419,6 +3451,18 @@ class MandalaEngineView extends ItemView {
 		removeBackgroundImage.addEventListener( 'click', async () => {
 			await this.plugin.clearMandalaBackgroundImage( file );
 		} );
+
+		if (file.name === 'index.md') {
+			const lists = sections.folder.createDiv('mandala-option-lists');
+			lists.createEl('strong', {text:'一覧を表示'});
+			if (this.plugin.isSiteNote(file) && file.path !== this.plugin.sitePrefix() + 'index.md') {
+				this.plugin.addFolderListOption(lists, file);
+			}
+			this.plugin.addFolderListOption(lists, file, true);
+		}
+		for (const body of Object.values(sections)) {
+			if (!body.childElementCount) body.parentElement.remove();
+		}
 
 		const aboutButton = palettePanel.createEl( 'button', {
 			text: `Mandala Engine v${ this.plugin.manifest.version }`,
@@ -5051,8 +5095,9 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		const key = local ? 'mandala_show_obsidian_list' : 'mandala_show_list';
 		const row = panel.createDiv('mandala-engine-palette__color');
 		const label = row.createEl('label');
-		const box = label.createEl('input', {type:'checkbox'});
-		label.createEl('span', {text:local ? ' Obsidianでフォルダ内の一覧を表示' : ' Webでフォルダ内の一覧を表示'});
+		const target = local ? 'Obsidian' : 'Web';
+		const box = label.createEl('input', {type:'checkbox', attr:{'aria-label':target + 'でフォルダ内の一覧を表示'}});
+		label.createEl('span', {text:target});
 		const value = this.app.metadataCache.getFileCache(file)?.frontmatter?.[key];
 		box.checked = local ? value === true : value !== false;
 		box.onchange = async () => {
