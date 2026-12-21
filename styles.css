@@ -1495,3 +1495,54 @@
 	min-height: 44px;
 	white-space: normal;
 }
+
+.mandala-engine-view--main:has(.mandala-folder-notes) {
+	align-items: flex-start;
+}
+.mandala-folder-notes {
+	margin-top: 2rem;
+	padding-bottom: 2rem;
+	color: var(--mandala-text-color);
+	container-type: inline-size;
+}
+.mandala-folder-notes h3 {
+	font-size: 0.9rem;
+	margin: 0 0 0.7rem;
+}
+.mandala-folder-notes button.mandala-note-row {
+	display: grid;
+	width: 100%;
+	height: auto;
+	min-height: 44px;
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	gap: 0.25em 0.9em;
+	padding: 0.8em 0.3em;
+	text-align: left;
+	color: inherit;
+	white-space: normal;
+	background: transparent;
+	box-shadow: none;
+	border: none;
+	border-top: 1px solid var(--mandala-border-color);
+	border-radius: 0;
+	cursor: pointer;
+}
+.mandala-folder-notes button.mandala-note-row:is(:hover,:focus-visible) {
+	background: var(--mandala-soft-surface-hover);
+}
+.mandala-note-title {
+	font-weight: 550;
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+}
+.mandala-note-row time, .mandala-note-status {
+	font-size: 0.82em;
+	color: var(--mandala-muted-color);
+	font-variant-numeric: tabular-nums;
+}
+.mandala-note-status::before { content: "○ "; }
+.mandala-note-status.is-target::before { content: "● "; }
+@container (max-width: 440px) {
+	.mandala-folder-notes button.mandala-note-row { grid-template-columns: 1fr auto; }
+	.mandala-note-title { grid-row: 2; grid-column: 1 / -1; }
+}

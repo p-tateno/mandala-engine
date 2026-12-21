@@ -1749,6 +1749,60 @@ class MandalaEngineView extends ItemView {
 		return forbidden;
 	}
 
+	folderNotes(index) {
+		const cache = this.app.metadataCache;
+		return (index.parent?.children || [])
+			.filter(file => file instanceof TFile && file.extension === 'md' && file.path !== index.path)
+			.map(file => {
+				const fm = cache.getFileCache(file)?.frontmatter || {};
+				const title = [fm.title, fm.mandala_title, file.basename]
+					.find(t => typeof t === 'string' && t.trim()).trim().replace(/<br\s*\/?>/gi,' ');
+				const stamp = String(fm.created || '').match(/^\d{4}-\d{2}-\d{2}/)?.[0]
+					|| file.basename.match(/\d{4}-\d{2}-\d{2}/)?.[0];
+				const date = stamp || this.plugin.getLocalDate(new Date(file.stat.ctime));
+				const status = fm.private === true ? '非公開'
+					: fm.draft === true || fm.publish === false ? '下書き'
+					: fm.publish === true ? '公開対象' : '未設定';
+				return {file, title, date, status};
+			})
+			.sort((a,b) => b.date.localeCompare(a.date) || a.title.localeCompare(b.title,'ja'));
+	}
+
+	renderFolderNotes() {
+		const list = this.folderList;
+		if (!list || !list.el.isConnected) return;
+		const {el,index} = list;
+		const rows = this.folderNotes(index);
+		el.empty();
+		el.createEl('h3', {text:'フォルダ内のノート（' + rows.length + '件）'});
+		if (!rows.length) el.createEl('p', {text:'このフォルダにほかのノートはありません。'});
+		for (const {file,title,date,status} of rows) {
+			const row = el.createEl('button', {type:'button', cls:'mandala-note-row', attr:{title:file.path}});
+			row.createEl('time', {text:date, attr:{datetime:date}});
+			row.createEl('span', {cls:'mandala-note-title', text:title});
+			const badge = row.createEl('span', {cls:'mandala-note-status', text:status});
+			if (status === '公開対象') badge.addClass('is-target');
+			row.onclick = () => this.openMarkdownFile(file);
+		}
+	}
+
+	watchFolderNotes() {
+		const schedule = (file, oldPath) => {
+			const folder = this.folderList?.index.parent;
+			if (!folder || file.extension !== 'md') return;
+			if (file.parent !== folder && oldPath?.split('/').slice(0,-1).join('/') !==
+				(folder.path === '/' ? '' : folder.path)) return;
+			clearTimeout(this.folderListTimer);
+			this.folderListTimer = setTimeout(() => this.renderFolderNotes(), 120);
+		};
+		const {vault,metadataCache} = this.app;
+		for (const event of ['create','delete','rename']) {
+			this.registerEvent(vault.on(event, (file, oldPath) => schedule(file,oldPath)));
+		}
+		this.registerEvent(metadataCache.on('changed', file => schedule(file)));
+		this.register(() => clearTimeout(this.folderListTimer));
+	}
+
 	async openMarkdownFile( file ) {
 		if ( ! ( file instanceof TFile ) ) {
 			new Notice( 'Markdownファイルが見つかりません。' );
@@ -2930,6 +2984,7 @@ class MandalaEngineView extends ItemView {
 			}
 			this.clearCellDrag();
 		} );
+		this.watchFolderNotes();
 		this.registerEvent(
 			this.app.workspace.on( 'file-open', () => {
 				if ( this.mode === 'sidebar' ) {
@@ -2963,6 +3018,7 @@ class MandalaEngineView extends ItemView {
 		const container = this.containerEl.children[ 1 ];
 		this.clearMobileTouchGesture();
 		this.clearBackgroundImageDrop();
+		this.folderList = null;
 		this.clearContainerClickBinding();
 		container.empty();
 		container.removeClass( 'mandala-engine-view--main' );
@@ -3223,6 +3279,9 @@ class MandalaEngineView extends ItemView {
 		if (file.name === 'index.md' && this.plugin.isSiteNote(file) && file.path !== this.plugin.sitePrefix() + 'index.md') {
 			this.plugin.addFolderListOption(palettePanel, file);
 		}
+		if (file.name === 'index.md') {
+			this.plugin.addFolderListOption(palettePanel, file, true);
+		}
 
 		const rootFile = this.plugin.getMandalaRootFile( file );
 		if (rootFile === file && this.plugin.getMandalaRole(file) === 'root') {
@@ -3478,6 +3537,11 @@ class MandalaEngineView extends ItemView {
 		}
 
 		const grid = workspace.createDiv( 'mandala-engine-grid' );
+		if (file.name === 'index.md' && frontmatter.mandala_show_obsidian_list === true && this.editingPosition === null) {
+			const el = workspace.createEl('section', {cls:'mandala-folder-notes'});
+			this.folderList = {el, index:file};
+			this.renderFolderNotes();
+		}
 		const placement = this.photoTarget(file,0);
 		const mosaic = placement.full && placement.path;
 
@@ -4944,8 +5008,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		}
 	}
 
-	getLocalDate() {
-		const now = new Date();
+	getLocalDate(now = new Date()) {
 		const year = String( now.getFullYear() );
 		const month = String( now.getMonth() + 1 ).padStart( 2, '0' );
 		const day = String( now.getDate() ).padStart( 2, '0' );
@@ -4984,20 +5047,22 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		return !!prefix && file instanceof TFile && file.path.startsWith( prefix );
 	}
 
-	addFolderListOption(panel, file) {
+	addFolderListOption(panel, file, local = false) {
+		const key = local ? 'mandala_show_obsidian_list' : 'mandala_show_list';
 		const row = panel.createDiv('mandala-engine-palette__color');
 		const label = row.createEl('label');
 		const box = label.createEl('input', {type:'checkbox'});
-		label.createEl('span', {text:' Webでフォルダ内の一覧を表示'});
-		box.checked = this.app.metadataCache.getFileCache(file)?.frontmatter?.mandala_show_list !== false;
+		label.createEl('span', {text:local ? ' Obsidianでフォルダ内の一覧を表示' : ' Webでフォルダ内の一覧を表示'});
+		const value = this.app.metadataCache.getFileCache(file)?.frontmatter?.[key];
+		box.checked = local ? value === true : value !== false;
 		box.onchange = async () => {
 			const enabled = box.checked;
 			box.disabled = true;
 			try {
 				await this.app.fileManager.processFrontMatter(file, fm => {
-					fm.mandala_show_list = enabled;
+					fm[key] = enabled;
 				});
-				await this.waitForFileMetadata(file, fm => fm.mandala_show_list === enabled);
+				await this.waitForFileMetadata(file, fm => fm[key] === enabled);
 			} catch (error) {
 				box.checked = !enabled;
 				new Notice('一覧の表示設定を保存できませんでした。');
