@@ -1934,6 +1934,32 @@ class MandalaEngineView extends ItemView {
 		return false;
 	}
 
+	handleOptionReturn(event) {
+		if (!event.altKey || event.shiftKey || event.metaKey || event.ctrlKey ||
+			event.isComposing || event.keyCode === 229) return false;
+		if (event.key !== 'Enter' && event.code !== 'Enter' &&
+			event.code !== 'NumpadEnter' && event.keyCode !== 13) return false;
+		event.preventDefault();
+		event.stopPropagation();
+		if (!event.repeat) void this.saveCurrentEditing();
+		return true;
+	}
+
+	bindCellEditorKeys(title, summary) {
+		const onKey = event => {
+			if (this.handleOptionReturn(event)) return;
+			if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+			if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) return;
+			const from = event.shiftKey ? summary : title;
+			if (event.currentTarget !== from) return;
+			event.preventDefault();
+			event.stopPropagation();
+			(event.shiftKey ? title : summary).focus();
+		};
+		title.addEventListener('keydown', onKey);
+		summary.addEventListener('keydown', onKey);
+	}
+
 	getEditorValues() {
 		if ( this.editingPosition === null ) {
 			return null;
@@ -1944,7 +1970,7 @@ class MandalaEngineView extends ItemView {
 		const title = cell && cell.querySelector( '.mandala-engine-cell__note-editor' );
 		const summary = cell && cell.querySelector( '.mandala-engine-cell__summary-editor' );
 		return title && summary
-			? { title: title.innerText.trim(), summary: summary.innerText.trim() }
+			? { title: title.innerText.trim().replace(/\r?\n/g, '<br>'), summary: summary.innerText.trim() }
 			: null;
 	}
 
@@ -2966,6 +2992,15 @@ class MandalaEngineView extends ItemView {
 	}
 
 	async onOpen() {
+		// Capture before document-level shortcuts, only in this view's active cell editor.
+		this.registerDomEvent(this.containerEl.ownerDocument.defaultView, 'keydown', event => {
+			if (!event.altKey || this.editingPosition === null) return;
+			const field = event.target?.closest?.('.mandala-engine-cell__note-editor, .mandala-engine-cell__summary-editor');
+			if (!field || !this.containerEl.contains(field)) return;
+			const cell = field.closest('.mandala-engine-cell.is-editing');
+			if (cell?.dataset.position !== String(this.editingPosition)) return;
+			this.handleOptionReturn(event);
+		}, {capture: true});
 		this.registerDomEvent( this.containerEl.ownerDocument, 'keydown', async ( event ) => {
 			if ( event.isComposing || event.keyCode === 229 ) {
 				return;
@@ -3644,16 +3679,6 @@ class MandalaEngineView extends ItemView {
 							spellcheck: 'false',
 						},
 					} );
-					titleEditor.addEventListener( 'keydown', ( event ) => {
-						if ( event.key === 'Enter' ) {
-							if ( event.isComposing || event.keyCode === 229 ) {
-								return;
-							}
-							event.preventDefault();
-							summaryEditor.focus();
-						}
-					} );
-
 					const summaryEditor = cell.createEl( 'p', {
 						text: String( summary ),
 						cls: 'mandala-engine-cell__summary-editor',
@@ -3662,6 +3687,8 @@ class MandalaEngineView extends ItemView {
 							'data-placeholder': '要約文',
 						},
 					} );
+
+					this.bindCellEditorKeys(titleEditor, summaryEditor);
 
 					const actions = cell.createDiv( 'mandala-engine-cell__actions' );
 					this.photoControls(actions, cell, file, 0, placement.path, this.plugin.getMandalaRole(file));
@@ -3854,16 +3881,6 @@ class MandalaEngineView extends ItemView {
 						spellcheck: 'false',
 					},
 				} );
-				noteEditor.addEventListener( 'keydown', ( event ) => {
-					if ( event.key === 'Enter' ) {
-						if ( event.isComposing || event.keyCode === 229 ) {
-							return;
-						}
-						event.preventDefault();
-						summaryEditor.focus();
-					}
-				} );
-
 				const summaryEditor = cell.createEl( 'p', {
 					text: display.summary
 						? String( display.summary )
@@ -3874,6 +3891,8 @@ class MandalaEngineView extends ItemView {
 						'data-placeholder': '要約文',
 					},
 				} );
+
+				this.bindCellEditorKeys(noteEditor, summaryEditor);
 
 				const actions = cell.createDiv( 'mandala-engine-cell__actions' );
 				this.photoControls(actions, cell, file, position, frontmatter[property+'_image'], linkedFile ? connectionType : link ? 'missing' : '');
