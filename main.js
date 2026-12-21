@@ -2560,7 +2560,7 @@ class MandalaEngineView extends ItemView {
 					saved = await this.plugin.saveCenterCell(file,values.title,values.summary,target.slot ? undefined : photo,full?.full);
 				} else {
 					const titleEdited = values.title !== this.editingInitial.title;
-					saved = await this.plugin.saveCell(file,position,link,values.title,values.summary,'',photo,full,titleEdited);
+					saved = await this.plugin.saveCell(file,position,link,values.title,values.summary,'',photo,full,titleEdited,values.summary !== this.editingInitial.summary);
 				}
 			}
 		} catch (error) { console.error(error); new Notice('保存できませんでした。画像と保存先を確認してください。'); }
@@ -6057,7 +6057,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		this.app.workspace.requestSaveLayout();
 	}
 
-	async saveCell( sourceFile, position, noteName, title, summary, connectionType = '', photo = undefined, scope = undefined, titleEdited = false ) {
+	async saveCell( sourceFile, position, noteName, title, summary, connectionType = '', photo = undefined, scope = undefined, titleEdited = false, summaryEdited = false ) {
 		const cleanName = this.cleanLink( noteName );
 		const cleanTitle = String( title || '' ).trim();
 		if ( ! cleanTitle ) {
@@ -6138,18 +6138,22 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 						writePhoto(fm,key,photo,scope);
 					}
 				});
-				// A dropped file's fallback name is not an explicitly edited title.
-				if (titleEdited && linkedFile !== sourceFile && linkedFile.extension === 'md') {
-					const hasTitle = fm => String(fm?.mandala_title ?? '').trim() !== '';
-					if (!hasTitle(this.app.metadataCache.getFileCache(linkedFile)?.frontmatter)) {
+				// Only seed explicitly edited fields. Recheck the file in case the cache is stale.
+				const seedSummary = summaryEdited && localSummary.trim() !== '';
+				if ((titleEdited || seedSummary) && linkedFile !== sourceFile && linkedFile.extension === 'md') {
+					const missing = value => String(value ?? '').trim() === '';
+					const ready = fm => (!titleEdited || !missing(fm?.mandala_title))
+						&& (!seedSummary || !missing(fm?.mandala_summary));
+					if (!ready(this.app.metadataCache.getFileCache(linkedFile)?.frontmatter)) {
 						try {
 							await this.app.fileManager.processFrontMatter(linkedFile, fm => {
-								if (!hasTitle(fm)) fm.mandala_title = cleanTitle;
+								if (titleEdited && missing(fm.mandala_title)) fm.mandala_title = cleanTitle;
+								if (seedSummary && missing(fm.mandala_summary)) fm.mandala_summary = localSummary;
 							});
-							await this.waitForFileMetadata(linkedFile, hasTitle);
+							await this.waitForFileMetadata(linkedFile, ready);
 						} catch (error) {
 							console.error(error);
-							new Notice('セルの表示名は保存しましたが、参照先のタイトルを設定できませんでした。');
+							new Notice('セルは保存しましたが、参照先の初期設定に失敗しました。');
 						}
 					}
 				}
