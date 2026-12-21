@@ -3220,6 +3220,10 @@ class MandalaEngineView extends ItemView {
 			text: `表示: ${ this.plugin.getColorModeLabel( effectiveColorMode ) }`,
 		} );
 
+		if (file.name === 'index.md' && this.plugin.isSiteNote(file) && file.path !== this.plugin.sitePrefix() + 'index.md') {
+			this.plugin.addFolderListOption(palettePanel, file);
+		}
+
 		const rootFile = this.plugin.getMandalaRootFile( file );
 		if (rootFile === file && this.plugin.getMandalaRole(file) === 'root') {
 			const row = palettePanel.createDiv('mandala-engine-palette__color');
@@ -3937,6 +3941,28 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 				return canUndo;
 			},
 		} );
+
+		// A folder move may also emit a rename per descendant. Batch them.
+		this.movesStopped = false;
+		this.mandalaMoves = new Map();
+		this.moveWork = Promise.resolve();
+		this.registerEvent(this.app.vault.on('rename', (entry, previous) => {
+			if (!previous || !entry || previous === entry.path) return;
+			this.mandalaMoves.set(previous.normalize('NFC'), entry);
+			clearTimeout(this.moveTimer);
+			this.moveTimer = setTimeout(() => {
+				const batch = this.mandalaMoves;
+				this.mandalaMoves = new Map();
+				this.moveWork = this.moveWork.then(() => this.followMandalaMoves(batch)).catch(error => {
+					console.error('Mandala Engine rename', error);
+					new Notice('マンダラの移動後のリンク更新に失敗しました。');
+				});
+			}, 450);
+		}));
+		this.register(() => {
+			clearTimeout(this.moveTimer);
+			this.movesStopped = true;
+		});
 
 		this.registerEvent( this.app.workspace.on( 'file-open', ( file ) => {
 			void this.handleRootFileOpen( file, null ).catch( ( error ) => {
@@ -4958,6 +4984,28 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		return !!prefix && file instanceof TFile && file.path.startsWith( prefix );
 	}
 
+	addFolderListOption(panel, file) {
+		const row = panel.createDiv('mandala-engine-palette__color');
+		const label = row.createEl('label');
+		const box = label.createEl('input', {type:'checkbox'});
+		label.createEl('span', {text:' Webでフォルダ内の一覧を表示'});
+		box.checked = this.app.metadataCache.getFileCache(file)?.frontmatter?.mandala_show_list !== false;
+		box.onchange = async () => {
+			const enabled = box.checked;
+			box.disabled = true;
+			try {
+				await this.app.fileManager.processFrontMatter(file, fm => {
+					fm.mandala_show_list = enabled;
+				});
+				await this.waitForFileMetadata(file, fm => fm.mandala_show_list === enabled);
+			} catch (error) {
+				box.checked = !enabled;
+				new Notice('一覧の表示設定を保存できませんでした。');
+				console.error(error);
+			} finally { box.disabled = false; }
+		};
+	}
+
 	async createMandalaAt(source, position, input, summary = '') {
 		const name = input.trim().normalize('NFC');
 		if (!name || name.includes('/') || !Number.isInteger(position) || position < 1 || position > 8)
@@ -4980,7 +5028,7 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 		const body = [
 			'---', 'created: ' + this.getLocalDate(), 'mandala_role: root',
 			'mandala_title: ' + JSON.stringify(name), 'mandala_theme: inherit',
-			'mandala_color_mode: inherit', 'mandala_folder: .', 'categories:', '  - "[[Mandala]]"',
+			'mandala_color_mode: inherit', 'mandala_folder: .', 'mandala_show_list: false', 'categories:', '  - "[[Mandala]]"',
 			...(site ? ['publish: false'] : []), '---', ''
 		].join('\n');
 		const dir = await vault.createFolder(folder);
@@ -5007,6 +5055,104 @@ module.exports = class MandalaEnginePlugin extends Plugin {
 			this.waitForFileMetadata(target, fm => fm.mandala_title === name),
 		]);
 		return target;
+	}
+
+	async followMandalaMoves(batch) {
+		if (this.movesStopped) return;
+		const {vault, metadataCache, fileManager, workspace} = this.app;
+		const paths = new Map();
+		const collect = (old, entry) => {
+			if (entry instanceof TFolder) {
+				for (const child of entry.children) collect(old + '/' + child.name.normalize('NFC'), child);
+			}
+			if (old !== entry.path && vault.getAbstractFileByPath(entry.path) === entry) paths.set(old, entry);
+		};
+		for (const [old, entry] of batch) collect(old, entry);
+		if (!paths.size) return;
+		const moved = path => {
+			if (!path) return path;
+			const entry = paths.get(path.normalize('NFC'));
+			return entry && vault.getAbstractFileByPath(entry.path) === entry ? entry.path : path;
+		};
+
+		// Keep open grids and their back paths on the same notes.
+		let refresh = false;
+		this.explorerRootPath = moved(this.explorerRootPath);
+		for (const type of [VIEW_TYPE, EXPLORER_VIEW_TYPE]) {
+			for (const {view} of workspace.getLeavesOfType(type)) {
+				for (const key of ['sourcePath','rootPath']) {
+					if (view[key] && moved(view[key]) !== view[key]) {
+						view[key] = moved(view[key]);
+						refresh = true;
+					}
+				}
+				if (Array.isArray(view.track)) {
+					const track = view.track.map(moved);
+					if (track.some((path,i) => path !== view.track[i])) refresh = true;
+					view.track = track;
+				}
+				for (const key of ['outlineExpandedPaths','outlineKnownRoots']) {
+					if (view[key]) view[key] = new Set([...view[key]].map(moved));
+				}
+			}
+		}
+
+		const prefix = this.sitePrefix();
+		const update = (file, fm) => {
+			const changes = {};
+			if (!fm) return changes;
+			for (const [key, value] of Object.entries(fm)) {
+				if (typeof value !== 'string' || !value) continue;
+				if (key === 'mandala_folder' && value !== '.') {
+					const base = this.isSiteNote(file) ? prefix : '';
+					const next = moved(base + value);
+					if (next === base + value || !next.startsWith(base)) continue;
+					const relative = next.slice(base.length);
+					if (this.resolveChildFolder(file, relative) === next) changes[key] = relative;
+					continue;
+				}
+				const note = /^mandala_(parent|[1-8])$/.test(key);
+				if (!note && !/^mandala_(background|[0-8])_image$/.test(key)) continue;
+				const link = /^\[\[([^\]#|]+)([^\]]*)\]\]$/.exec(value);
+				if (note && !link) continue;
+				const raw = link ? link[1] : value;
+				const omitExt = note && !/\.md$/i.test(raw);
+				const path = omitExt ? raw + '.md' : raw;
+				const next = moved(path);
+				if (next === path) continue;
+				const label = omitExt ? next.slice(0,-3) : next;
+				changes[key] = link ? '[[' + label + link[2] + ']]' : label;
+			}
+			return changes;
+		};
+
+		let count = 0;
+		const failed = [];
+		const targets = new Set(paths.values());
+		for (const file of vault.getMarkdownFiles()) {
+			if (this.movesStopped) return;
+			try {
+				const cached = metadataCache.getFileCache(file)?.frontmatter;
+				if (!targets.has(file) && !Object.keys(update(file,cached)).length) continue;
+				// A moved file may lack cached metadata. Check the current YAML before writing.
+				const info = getFrontMatterInfo(await vault.cachedRead(file));
+				if (!info.exists || !/^mandala_/m.test(info.frontmatter) ||
+					!Object.keys(update(file,parseYaml(info.frontmatter))).length) continue;
+				await fileManager.processFrontMatter(file, fm => {
+					// Recheck current fields, since Obsidian may already have updated some links.
+					const changes = update(file, fm);
+					Object.assign(fm, changes);
+					count += Object.keys(changes).length;
+				});
+			} catch (error) {
+				console.error('Mandala Engine link update', file.path, error);
+				failed.push(file.path);
+			}
+		}
+		if (count) new Notice('マンダラの移動先を反映しました（' + count + '件）');
+		if (failed.length) new Notice('リンクの確認が必要です（' + failed.length + '件）' + failed[0]);
+		if (refresh) workspace.requestSaveLayout();
+		if (refresh || count) await this.refreshViews();
 	}
 
 	async publishTree(root) {
